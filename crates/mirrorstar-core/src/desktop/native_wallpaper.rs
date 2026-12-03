@@ -12,6 +12,9 @@ const REG_VAL_WALLPAPER_STYLE: &str = "WallPaperStyle";
 /// 注册表壁纸平铺标志值名
 const REG_VAL_TILE_WALLPAPER: &str = "TileWallpaper";
 
+/// 注册表壁纸图片路径值名（`WallPaper`，REG_SZ）
+const REG_VAL_WALLPAPER_PATH: &str = "WallPaper";
+
 /// 判断文件格式是否支持 Windows 原生壁纸 API
 pub fn is_native_supported(file_path: &str) -> bool {
     let ext = std::path::Path::new(file_path)
@@ -97,6 +100,49 @@ pub fn set_native_wallpaper(
         return Err(e);
     }
 
+    Ok(())
+}
+
+/// 仅持久化系统壁纸设置到注册表（WallPaperStyle / TileWallpaper / WallPaper），
+/// 不调用 SystemParametersInfoW、不广播 WM_SETTINGCHANGE。
+///
+/// 等价于 SPI_SETDESKWALLPAPER 的 SPIF_UPDATEINIFILE 持久化效果，供启动/关机等
+/// 时机使用，避免重建 Win11 raised desktop 的 WorkerW（`SPI_SETDESKWALLPAPER` 会
+/// 销毁并重建 WorkerW，可能打掉正在播放的动态壁纸窗口）。
+///
+/// 写入的注册表值在下次桌面初始化时生效（如开机后 Explorer 读取到的静态壁纸）。
+///
+/// # 错误
+///
+/// - `image_path` 为空或含嵌入式 NUL → `MirrorStarError::DesktopIntegration`
+/// - 打开注册表 / 写入任一值失败 → `MirrorStarError::DesktopIntegration`
+pub fn persist_native_wallpaper(
+    image_path: &str,
+    scaling_mode: ScalingMode,
+) -> Result<(), crate::MirrorStarError> {
+    // 空路径：写入后桌面无壁纸可用，视为调用方错误
+    if image_path.is_empty() {
+        return Err(crate::MirrorStarError::DesktopIntegration(
+            "persist_native_wallpaper: 壁纸路径为空".to_string(),
+        ));
+    }
+    // 嵌入式 NUL 会被注册表字符串截断为前缀路径，提前拒绝
+    if image_path.contains('\0') {
+        return Err(crate::MirrorStarError::DesktopIntegration(format!(
+            "persist_native_wallpaper: 路径含嵌入式 NUL 字符：{}",
+            image_path
+        )));
+    }
+
+    let (style, tile) = scaling_mode_to_style(scaling_mode);
+    write_wallpaper_style(style, tile)?;
+    write_wallpaper_path(image_path)?;
+
+    tracing::info!(
+        image_path,
+        scaling = ?scaling_mode,
+        "系统壁纸设置已持久化到注册表（未调用 SystemParametersInfoW）"
+    );
     Ok(())
 }
 
@@ -191,6 +237,30 @@ fn write_wallpaper_style(style: &str, tile: &str) -> Result<(), crate::MirrorSta
         .set_value(REG_VAL_TILE_WALLPAPER, &tile)
         .map_err(|e| {
             crate::MirrorStarError::DesktopIntegration(format!("写入 TileWallpaper 失败: {}", e))
+        })?;
+
+    Ok(())
+}
+
+/// 写入注册表 `WallPaper` 值（壁纸图片路径，REG_SZ）
+///
+/// 仅供 [`persist_native_wallpaper`] 使用：只更新持久化设置，不触发系统壁纸刷新。
+/// 失败映射为 `MirrorStarError::DesktopIntegration`，与 `write_wallpaper_style` 风格一致。
+fn write_wallpaper_path(image_path: &str) -> Result<(), crate::MirrorStarError> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let desktop = hkcu
+        .open_subkey_with_flags(REG_DESKTOP_SUBKEY, KEY_SET_VALUE)
+        .map_err(|e| {
+            crate::MirrorStarError::DesktopIntegration(format!("打开注册表失败: {}", e))
+        })?;
+
+    desktop
+        .set_value(REG_VAL_WALLPAPER_PATH, &image_path)
+        .map_err(|e| {
+            crate::MirrorStarError::DesktopIntegration(format!("写入 WallPaper 失败: {}", e))
         })?;
 
     Ok(())
@@ -590,6 +660,27 @@ mod tests {
         assert!(!is_native_supported("image.webm"));
         assert!(!is_native_supported("image.mp4"));
         assert!(!is_native_supported("image")); // 无扩展名
+    }
+
+    /// Task 8.6：`persist_native_wallpaper` 的纯错误路径
+    ///
+    /// 空路径 / 含嵌入式 NUL 的路径会在任何注册表写入前返回 Err，因此可安全自动化
+    /// 运行，不会修改用户系统设置。成功路径会写真实注册表，故不设普通单测。
+    #[test]
+    fn persist_native_wallpaper_rejects_invalid_path_before_registry_write() {
+        let empty = persist_native_wallpaper("", ScalingMode::Fill);
+        assert!(
+            matches!(empty, Err(crate::MirrorStarError::DesktopIntegration(_))),
+            "空路径应返回 DesktopIntegration，实际: {:?}",
+            empty
+        );
+
+        let nul = persist_native_wallpaper("C:\\wall\\a\0b.jpg", ScalingMode::Fill);
+        assert!(
+            matches!(nul, Err(crate::MirrorStarError::DesktopIntegration(_))),
+            "含 NUL 路径应返回 DesktopIntegration，实际: {:?}",
+            nul
+        );
     }
 
     // ── v4.1 Medium findings 文档化测试 ──────────────────────────────────

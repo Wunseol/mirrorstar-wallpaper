@@ -406,6 +406,9 @@ async fn run_loop(
     // 引擎构造默认 per_monitor；boot / 轮换会快照 renderer_config 读引擎内部
     // arrangement，此处先同步顶层配置，避免 Span / AllSame 几何错位（P0-2）。
     handle.engine.lock().await.set_arrangement(cfg.arrangement);
+    // 启动期先把上次主屏视频壁纸的首帧写为系统静态壁纸（Task 4），避免启动桌面空窗。
+    // 内部所有失败路径仅记日志，不阻塞后续 apply_boot。
+    apply_startup_boot_frame(&handle, &layout).await;
     // 记录已生效的排列：主循环据此检测排列变更并按新布局即时重建。
     let mut applied_arrangement = cfg.arrangement;
     apply_boot(&handle, &layout, &app).await;
@@ -777,6 +780,119 @@ fn invalidate_all_samplers(handle: &SchedulerHandle, layout: &LayoutPlane) {
 }
 
 // ── 开机 / 唤醒解析（一次 apply，DR-12 / DR-18 / DR-21）─────────────────────
+
+/// 启动期主屏视频首帧跟踪的目标单元 key（纯函数）。
+///
+/// - `PerMonitor`：`layout.primary` 优先，缺失时回退 `layout.display_order.first()`；
+/// - `AllSame` / `Span`：全局单元 [`layout::ALL_UNIT_KEY`]；
+/// - 空布局（无主屏且无显示器顺序）→ `None`。
+fn startup_primary_unit_key(layout: &LayoutPlane) -> Option<String> {
+    match layout.arrangement {
+        Arrangement::PerMonitor => layout
+            .primary
+            .clone()
+            .or_else(|| layout.display_order.first().cloned()),
+        Arrangement::AllSame | Arrangement::Span => Some(layout::ALL_UNIT_KEY.to_string()),
+    }
+}
+
+/// 启动期把上次主屏视频壁纸的首帧通过注册表持久化为系统静态壁纸（Task 4）。
+///
+/// 必须在 [`apply_boot`] 之前调用：先让系统桌面有一张静态画面，随后视频渲染器
+/// 嵌入 WorkerW 覆盖桌面，避免启动阶段桌面空窗（黑屏 / 旧壁纸残留）。
+///
+/// 采用注册表持久化（`persist_native_wallpaper`，不调用 `SystemParametersInfoW`、
+/// 不广播 `WM_SETTINGCHANGE`），因此不会触发 Win11 raised desktop 的 WorkerW 重建。
+///
+/// 所有失败路径仅记录日志并返回，**绝不**中断 / 阻塞 `apply_boot`：
+/// - 主屏单元无 `current_wallpaper_id` / 壁纸已删除 / 非 `Video` → 直接返回；
+/// - 首帧缓存尚未生成 → info 后返回；
+/// - 注册表持久化失败 → warn 后返回。
+async fn apply_startup_boot_frame(handle: &SchedulerHandle, layout: &LayoutPlane) {
+    let cfg = handle.config_manager.get_config();
+    // 解析主屏单元 key：PerMonitor 优先主屏（否则首个显示器），全局编排为 "all"。
+    let Some(key) = startup_primary_unit_key(layout) else {
+        return;
+    };
+
+    let current = {
+        let play = handle.playback.lock().unwrap_or_else(|e| e.into_inner());
+        play.units
+            .get(&key)
+            .and_then(|u| u.current_wallpaper_id.clone())
+    };
+    let Some(wallpaper_id) = current else {
+        return;
+    };
+    let Some(entry) = handle.config_manager.get_wallpaper(&wallpaper_id) else {
+        return;
+    };
+    if entry.wallpaper_type != WallpaperType::Video {
+        return;
+    }
+    let Some(frame_path) = mirrorstar_core::config::boot_frame_cache_path(&entry.file_path) else {
+        return;
+    };
+    if !frame_path.exists() {
+        tracing::info!(
+            key = %key,
+            wallpaper_id = %wallpaper_id,
+            "视频首帧缓存尚未生成，跳过启动期系统静态壁纸写入"
+        );
+        return;
+    }
+
+    // display_id 回退链与布局域一致：primary → 首个显示器 → 条目记录 → 空串。
+    let display_id = layout
+        .primary
+        .clone()
+        .or_else(|| layout.display_order.first().cloned())
+        .or_else(|| entry.display_id.clone())
+        .unwrap_or_default();
+    let scaling = cfg
+        .scaling
+        .modes
+        .get(&display_id)
+        .or_else(|| cfg.scaling.modes.get("all"))
+        .copied()
+        .unwrap_or(ScalingMode::Fill);
+
+    let frame_str = frame_path.to_string_lossy().to_string();
+    // 注册表持久化首帧（不触发桌面重建）：本进程尚无动态壁纸窗口，安全。
+    match tokio::task::spawn_blocking(move || {
+        mirrorstar_core::desktop::native_wallpaper::persist_native_wallpaper(&frame_str, scaling)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            crate::state::set_latest_video_frame(crate::state::LatestVideoFrame {
+                display_id: display_id.clone(),
+                wallpaper_id: wallpaper_id.clone(),
+                frame_path,
+                scaling_mode: scaling,
+            });
+            tracing::info!(
+                key = %key,
+                wallpaper_id = %wallpaper_id,
+                display_id = %display_id,
+                scaling = ?scaling,
+                "启动期已通过注册表持久化视频首帧（不触发桌面重建）"
+            );
+        }
+        Ok(Err(e)) => tracing::warn!(
+            key = %key,
+            wallpaper_id = %wallpaper_id,
+            error = %e,
+            "启动期视频首帧注册表持久化失败（不影响后续壁纸应用）"
+        ),
+        Err(e) => tracing::warn!(
+            key = %key,
+            wallpaper_id = %wallpaper_id,
+            error = %e,
+            "启动期视频首帧持久化任务 join 失败（不影响后续壁纸应用）"
+        ),
+    }
+}
 
 async fn apply_boot(handle: &SchedulerHandle, layout: &LayoutPlane, app: &tauri::AppHandle) {
     let boot_started = std::time::Instant::now();
@@ -1240,6 +1356,9 @@ async fn apply_wallpaper_to_unit(
         return UnitApplyResult::Failed;
     }
 
+    // 主屏 id：用于记录主屏实际使用的缩放模式与首帧跟踪（Task 3）。
+    let primary_id = primary_display_id(layout, &displays);
+
     // 配置为播放设置的真相源：轮换新建渲染器前同步一次，避免与异步配置写入的竞态。
     {
         let cfg = handle.config_manager.get_config();
@@ -1250,12 +1369,28 @@ async fn apply_wallpaper_to_unit(
     let mut any_ok = false;
     let mut any_err = false;
     let mut any_busy = false;
+    // 主屏实际使用的缩放模式 / 主屏是否成功应用（Swapped / Skipped 均算成功，Busy 不算）。
+    let mut primary_scaling: Option<ScalingMode> = None;
+    let mut primary_applied = false;
     for disp in &displays {
         let scaling = {
             let engine = handle.engine.lock().await;
             engine.scaling_mode_for(disp) // DR-25：继承该屏当前缩放模式
         };
-        match apply_to_display(&handle.engine, disp, source.clone(), ty, scaling).await {
+        let is_primary = primary_id.as_deref() == Some(disp.as_str());
+        if is_primary {
+            primary_scaling = Some(scaling);
+        }
+        let outcome = apply_to_display(&handle.engine, disp, source.clone(), ty, scaling).await;
+        if is_primary
+            && matches!(
+                &outcome,
+                Ok(ApplyOutcome::Swapped) | Ok(ApplyOutcome::Skipped)
+            )
+        {
+            primary_applied = true;
+        }
+        match outcome {
             Ok(ApplyOutcome::Swapped) => {
                 any_ok = true;
                 let _ = app.emit("wallpaper-state-changed", disp.clone());
@@ -1272,6 +1407,28 @@ async fn apply_wallpaper_to_unit(
                 any_err = true;
                 tracing::warn!(key, display = %disp, error = %e, "轮换 apply 失败（保持旧壁纸、游标推进跳过，DR-19）");
             }
+        }
+    }
+
+    // 主屏视频首帧跟踪（Task 3）：仅当单元覆盖主屏且主屏实际应用成功时更新。
+    // 非视频壁纸清除跟踪，避免 Explorer 恢复时写入过期首帧。
+    //
+    // 独立于 `any_ok` 判断：主屏 Skipped（同目标短路，全部 Skipped 时 any_ok 为 false）
+    // 也代表主屏当前壁纸已确定，仍需同步 / 清除首帧跟踪，否则跟踪会滞后于实际画面。
+    if unit_covers_primary(layout, key) && primary_applied {
+        match ty {
+            WallpaperType::Video => {
+                let display = primary_id
+                    .as_deref()
+                    .or_else(|| displays.first().map(String::as_str))
+                    .unwrap_or_default();
+                crate::state::note_video_wallpaper_active(
+                    &entry,
+                    display,
+                    primary_scaling.unwrap_or_default(),
+                );
+            }
+            _ => crate::state::clear_latest_video_frame(),
         }
     }
 
@@ -1372,6 +1529,35 @@ fn resolve_target_key(layout: &LayoutPlane, key: Option<String>) -> Option<Strin
     }
 }
 
+/// 单元是否覆盖系统主屏（纯函数，供主屏视频首帧跟踪判定）。
+///
+/// - `PerMonitor`：主屏 id 优先取 `layout.primary`，否则回退 `display_order.first()`；
+///   仅当单元 key 等于该主屏 id 时返回 `true`。
+/// - `AllSame` / `Span`：全局单元覆盖全部显示器（含主屏），恒为 `true`。
+fn unit_covers_primary(layout: &LayoutPlane, key: &str) -> bool {
+    match layout.arrangement {
+        Arrangement::PerMonitor => {
+            let primary = layout
+                .primary
+                .as_deref()
+                .or_else(|| layout.display_order.first().map(String::as_str));
+            primary == Some(key)
+        }
+        Arrangement::AllSame | Arrangement::Span => true,
+    }
+}
+
+/// 主屏显示器 id 解析（纯函数）。
+///
+/// 回退链：`layout.primary` → `layout.display_order.first()` → `displays.first()`。
+fn primary_display_id(layout: &LayoutPlane, displays: &[String]) -> Option<String> {
+    layout
+        .primary
+        .clone()
+        .or_else(|| layout.display_order.first().cloned())
+        .or_else(|| displays.first().cloned())
+}
+
 fn unit_is_rotatable(handle: &SchedulerHandle, key: &str) -> bool {
     let play = handle.playback.lock().unwrap_or_else(|e| e.into_inner());
     let Some(unit) = play.units.get(key) else {
@@ -1466,6 +1652,98 @@ mod tests {
     fn target_per_monitor_unknown_key_ignored() {
         let l = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("a"));
         assert_eq!(resolve_target_key(&l, Some("ghost".to_string())), None);
+    }
+
+    // ── unit_covers_primary / primary_display_id（主屏首帧跟踪）────────────
+
+    #[test]
+    fn covers_primary_per_monitor_only_primary_unit() {
+        let l = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("a"));
+        assert!(unit_covers_primary(&l, "a"), "主屏单元应覆盖主屏");
+        assert!(!unit_covers_primary(&l, "b"), "非主屏单元不应覆盖主屏");
+    }
+
+    #[test]
+    fn covers_primary_per_monitor_falls_back_to_first_display() {
+        // 无显式主屏（如枚举未标记 is_primary）→ 回退 display_order 首个
+        let l = layout_with(Arrangement::PerMonitor, &["a", "b"], None);
+        assert!(unit_covers_primary(&l, "a"));
+        assert!(!unit_covers_primary(&l, "b"));
+    }
+
+    #[test]
+    fn covers_primary_global_arrangements_always_true() {
+        // AllSame / Span：全局单元覆盖全部显示器（含主屏），任意 key 均视为覆盖。
+        let all_same = layout_with(Arrangement::AllSame, &[layout::ALL_UNIT_KEY], None);
+        assert!(unit_covers_primary(&all_same, layout::ALL_UNIT_KEY));
+        assert!(unit_covers_primary(&all_same, "anything"));
+        let span = layout_with(Arrangement::Span, &[layout::ALL_UNIT_KEY], None);
+        assert!(unit_covers_primary(&span, layout::ALL_UNIT_KEY));
+    }
+
+    #[test]
+    fn primary_display_id_fallback_chain() {
+        let mut l = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("b"));
+        let displays = vec!["c".to_string()];
+
+        // 1) 优先 layout.primary
+        assert_eq!(
+            primary_display_id(&l, &displays).as_deref(),
+            Some("b"),
+            "应优先使用 layout.primary"
+        );
+
+        // 2) 无 primary → display_order.first()
+        l.primary = None;
+        assert_eq!(
+            primary_display_id(&l, &displays).as_deref(),
+            Some("a"),
+            "无主屏时应回退 display_order.first()"
+        );
+
+        // 3) 无 primary / 无 display_order → 首个显示器
+        l.display_order.clear();
+        assert_eq!(
+            primary_display_id(&l, &displays).as_deref(),
+            Some("c"),
+            "无主屏与枚举顺序时应回退 displays.first()"
+        );
+
+        // 4) 全部为空 → None
+        assert_eq!(primary_display_id(&l, &[]), None);
+    }
+
+    // ── startup_primary_unit_key（启动期主屏首帧目标单元）──────────────────
+
+    #[test]
+    fn startup_unit_key_per_monitor_prefers_primary() {
+        let l = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("b"));
+        assert_eq!(startup_primary_unit_key(&l).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn startup_unit_key_per_monitor_falls_back_to_first_display() {
+        let l = layout_with(Arrangement::PerMonitor, &["a", "b"], None);
+        assert_eq!(startup_primary_unit_key(&l).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn startup_unit_key_global_arrangement_returns_all() {
+        for arrangement in [Arrangement::AllSame, Arrangement::Span] {
+            let l = layout_with(arrangement, &[layout::ALL_UNIT_KEY], None);
+            assert_eq!(
+                startup_primary_unit_key(&l).as_deref(),
+                Some(layout::ALL_UNIT_KEY),
+                "全局编排应返回全局单元 key"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_unit_key_empty_layout_returns_none() {
+        // 空布局（无主屏 / 无显示器顺序）→ None
+        let l = LayoutPlane::default();
+        assert_eq!(startup_primary_unit_key(&l), None);
     }
 
     // ── plan_pool_apply（N3 切池立即换图的目标决策）────────────────────────

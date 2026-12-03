@@ -782,16 +782,37 @@ pub async fn remove_wallpaper(
     // 使用 get_wallpaper 按 id 查找，避免全量克隆 Vec<WallpaperEntry>
     let entry = state.config_manager.get_wallpaper(&wallpaper_id);
 
-    // 如果壁纸正在运行，先关闭它
-    if let Some(ref entry) = entry {
+    // 如果壁纸正在运行，先关闭它；关闭后记录是否已无任何壁纸（布尔带出锁作用域，
+    // 供删除成功后判断是否需要恢复原壁纸）。条目不存在时视为 false。
+    let no_wallpapers_left = if let Some(ref entry) = entry {
         let mut engine = state.wallpaper_engine.lock().await;
         engine.close_wallpaper_by_path(&entry.file_path)?;
-    }
+        !engine.has_any_wallpaper()
+    } else {
+        false
+    };
 
     // 从配置库移除
     // remove_wallpaper 仅标记 dirty，命令返回前 flush_library 确保立即持久化
     let removed = state.config_manager.remove_wallpaper(&wallpaper_id)?;
+    // 若删除的正是当前主屏视频首帧跟踪的壁纸，同步清除跟踪，避免桌面停留在
+    // 已删除壁纸的首帧（后续安全时机也不会再写入该失效首帧）。
+    let cleared = crate::state::clear_latest_video_frame_if(&wallpaper_id);
     state.config_manager.flush_library()?;
+    // 跟踪被清除且桌面已无任何存活壁纸：把桌面从已删除壁纸的首帧恢复为用户原壁纸。
+    // engine 锁已释放，此时 SPI 写入无存活壁纸窗口（不会打掉动态壁纸），安全；
+    // best-effort，失败仅 warn（配置已移除，用户意图已达成）。
+    if cleared && no_wallpapers_left {
+        let desktop = state.desktop.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = desktop.restore_original_wallpaper() {
+            tracing::warn!(
+                error = %e,
+                "删除全部壁纸后恢复原壁纸失败（桌面可能停留在已删除壁纸首帧）"
+            );
+        } else {
+            tracing::info!("删除全部壁纸后已恢复原壁纸（避免桌面停留在已删除壁纸首帧）");
+        }
+    }
     if let Some(entry) = removed {
         // 修复：缩略图回收不再受 delete_file 约束——库条目已移除，缩略图即为孤儿，
         // 无论是否删除源文件都应回收，避免「移除库但保留文件」反复操作累积孤儿缩略图。
@@ -864,6 +885,38 @@ fn unit_key_for_display(arrangement: Arrangement, display_id: &str) -> String {
     match arrangement {
         Arrangement::PerMonitor => display_id.to_string(),
         Arrangement::AllSame | Arrangement::Span => ALL_UNIT_KEY.to_string(),
+    }
+}
+
+/// 枚举显示器并解析系统主屏 id：优先标记 `is_primary` 的显示器，否则首个显示器。
+///
+/// 枚举为空（无法判定）时返回 `None`。仅读取 `desktop` 锁，不获取 engine 锁。
+fn primary_display_id_from_displays(state: &AppState) -> Option<String> {
+    let displays = {
+        let desktop = state.desktop.lock().unwrap_or_else(|e| e.into_inner());
+        desktop.enumerate_displays()
+    };
+    displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())
+        .map(|d| d.id.clone())
+}
+
+/// 主屏首帧跟踪应使用的显示器 id（`None` 表示本次设置不参与首帧跟踪）。
+///
+/// - `AllSame` / `Span`：全局单元覆盖主屏，统一使用系统主屏 id（枚举失败时回退
+///   传入的 `display`），使 `"all"` 广播的多次调用写入同一跟踪、最终一致；
+/// - `PerMonitor`：仅当 `display` 是主屏时返回该 id，否则不跟踪。
+fn tracking_display_for(state: &AppState, display: &str) -> Option<String> {
+    match state.config_manager.get_config().arrangement {
+        Arrangement::PerMonitor => {
+            let primary = primary_display_id_from_displays(state)?;
+            (primary == display).then(|| display.to_string())
+        }
+        Arrangement::AllSame | Arrangement::Span => {
+            Some(primary_display_id_from_displays(state).unwrap_or_else(|| display.to_string()))
+        }
     }
 }
 
@@ -1029,6 +1082,18 @@ async fn set_wallpaper_inner(
         return Err(mirrorstar_core::MirrorStarError::DesktopIntegration(
             format!("显示器 {} 正在切换壁纸，请稍后再试", display),
         ));
+    }
+
+    // 主屏视频首帧跟踪（Task 3）：Switched / Skipped 均视为设置成功。
+    // 全局编排（AllSame / Span）下 "all" 广播会多次调用本函数，跟踪统一使用系统主屏 id，
+    // 保证多次调用最终一致；PerMonitor 下仅主屏参与跟踪。
+    // 非视频壁纸清除跟踪，避免 Explorer 恢复时写入过期首帧。
+    if let Some(tracking_display) = tracking_display_for(state.inner(), &display) {
+        if wp_type == WallpaperType::Video {
+            crate::state::note_video_wallpaper_active(entry, &tracking_display, scaling_mode);
+        } else {
+            crate::state::clear_latest_video_frame();
+        }
     }
 
     // v16-C-010: 4K GIF 首帧超阈值时 emit warning，前端 toast 提示用户

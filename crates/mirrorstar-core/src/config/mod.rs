@@ -15,6 +15,7 @@
 //! - 显示器信息：`mirrorstar_core::config::DisplayInfo`
 //! - 文件类型检测：`mirrorstar_core::config::detect_wallpaper_type`
 //! - 缩略图生成：`mirrorstar_core::config::{generate_thumbnail, generate_video_thumbnail, thumbnail_cache_path}`
+//! - 开机首帧缓存：`mirrorstar_core::config::{generate_boot_frame, boot_frame_cache_path, is_boot_frame_path, BOOT_FRAME_DIR_NAME}`
 //! - 壁纸类型枚举：`mirrorstar_core::config::WallpaperType`（重导出自 [`crate::wallpaper`]）
 //!
 //! 注意：`AppConfig` 及其子配置（`AudioConfig` / `VideoConfig` / `GifConfig` 等）通过
@@ -47,4 +48,7 @@ pub use manager::{
     ConfigManager, DisplayInfo, Pool, WallpaperEntry, WallpaperLibrary, WallpaperMetadata,
 };
 pub use playback::{PlaybackState, PlaybackStore, Unit, PLAYBACK_SCHEMA_VERSION};
-pub use thumbnail::{generate_thumbnail, generate_video_thumbnail, thumbnail_cache_path};
+pub use thumbnail::{
+    boot_frame_cache_path, generate_boot_frame, generate_thumbnail, generate_video_thumbnail,
+    is_boot_frame_path, thumbnail_cache_path, BOOT_FRAME_DIR_NAME,
+};

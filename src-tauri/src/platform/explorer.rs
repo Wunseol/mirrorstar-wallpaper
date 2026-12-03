@@ -168,6 +168,14 @@ fn trigger_heal_desktop_layer(reason: &str, debounce: bool) {
     }
 }
 
+/// 判断 `WM_ENDSESSION` 是否应清除会话结束标志（纯函数，便于单测）。
+///
+/// 仅当 `wParam == FALSE`（`wparam_is_true == false`，即关机/注销被取消）时返回 `true`；
+/// 会话确实结束时保持标志不变。
+fn should_clear_session_ending(wparam_is_true: bool) -> bool {
+    !wparam_is_true
+}
+
 /// Explorer 重启监控窗口过程的消息处理体
 ///
 /// 统一处理桌面层相关事件，均经 [`trigger_heal_desktop_layer`] 转 `state::try_heal_desktop_layer`：
@@ -183,7 +191,8 @@ fn handle_explorer_message(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, PostQuitMessage, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
-        PBT_APMRESUMESUSPEND, WM_DESTROY, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+        PBT_APMRESUMESUSPEND, WM_DESTROY, WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+        WM_WTSSESSION_CHANGE,
     };
 
     // 检查是否为 TaskbarCreated 消息
@@ -193,6 +202,28 @@ fn handle_explorer_message(
             trigger_heal_desktop_layer("TaskbarCreated", false);
             return windows::Win32::Foundation::LRESULT(0);
         }
+    }
+
+    // 系统关机 / 注销：登录会话即将结束。置位会话结束标志并在独立线程有界等待
+    // 写回视频首帧（不触发任何"恢复原壁纸"逻辑）；DefWindowProcW 对
+    // WM_QUERYENDSESSION 默认返回 TRUE，允许会话结束。
+    if msg == WM_QUERYENDSESSION {
+        tracing::info!("收到 WM_QUERYENDSESSION（系统关机/注销），准备写回视频首帧");
+        crate::state::mark_session_ending();
+        crate::state::write_boot_frame_on_session_end();
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    // 系统在 WM_QUERYENDSESSION 之后发送 WM_ENDSESSION：`wParam == FALSE` 表示关机/注销
+    // 被其它应用或用户取消，需清除会话结束标志——否则用户随后从托盘主动退出时，
+    // `perform_shutdown_blocking` 末尾仍会重写首帧，覆盖“托盘退出恢复原壁纸”的语义。
+    // 本分支不触发任何壁纸写入或恢复逻辑。
+    if msg == WM_ENDSESSION {
+        if should_clear_session_ending(wparam.0 != 0) {
+            crate::state::clear_session_ending();
+            tracing::info!("关机/注销已取消，清除会话结束标志（托盘退出仍恢复原壁纸）");
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
     // WorkerW / Progman 被销毁（WinEvent 回调转发）
@@ -497,5 +528,18 @@ mod tests {
         let mut padded = vec![0u16; 64];
         padded[..workerw.len()].copy_from_slice(&workerw);
         assert!(class_name_equals_ascii(&padded, workerw.len(), "WorkerW"));
+    }
+
+    /// `WM_ENDSESSION` 清除标志的纯逻辑：只有 wParam == FALSE（取消）才清除。
+    #[test]
+    fn should_clear_session_ending_only_on_cancel() {
+        assert!(
+            should_clear_session_ending(false),
+            "wParam == FALSE（关机/注销被取消）应清除会话结束标志"
+        );
+        assert!(
+            !should_clear_session_ending(true),
+            "wParam != FALSE（会话确实结束）应保持会话结束标志"
+        );
     }
 }

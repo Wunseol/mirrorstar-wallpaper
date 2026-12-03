@@ -8,9 +8,11 @@
 //! - Video 类型：使用随包分发的 mpv（`--vo=image` 抽帧）抽取首帧
 //! - Web 类型：无源文件，由命令层直接跳过缩略图生成
 
+use std::collections::HashSet;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::codecs::jpeg::JpegEncoder;
@@ -194,10 +196,11 @@ pub fn thumbnail_cache_path(file_path: &str) -> Option<PathBuf> {
     )
 }
 
-/// C-007 修复：mpv 抽帧临时目录命名的并发唯一性计数器
+/// C-007 修复：mpv 抽帧临时目录 / 临时文件命名的并发唯一性计数器
 ///
 /// mpv 后端每次调用会创建唯一临时输出目录
-/// `_mpv_tmp_{path_hex}_{counter}_{nanos}`：
+/// `_mpv_tmp_{path_hex}_{counter}_{nanos}`（开机首帧缓存的原子落盘临时文件也复用
+/// 该计数器保证进程内文件名唯一）：
 /// - `path_hex`：源视频路径字节的 hex 编码（见 [`path_to_hex`]，跨 Rust 版本稳定，
 ///   便于排查临时目录来源）
 /// - `counter`：进程内全局 `AtomicU64` 计数器（本静态量），每次调用单调递增，
@@ -434,34 +437,27 @@ fn find_mpv_frame(dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-/// 使用随包 mpv 抽取视频首帧生成缩略图（唯一后端实现）
+/// 使用随包 mpv 抽取视频首帧，返回帧文件路径与临时目录守卫（共享私有 helper）
 ///
-/// 作为视频缩略图的唯一后端，调用
+/// 调用
 /// `mpv --no-config --no-audio --frames=1 --vo=image --vo-image-format=jpg
 /// --vo-image-outdir=<tmp_dir> --start=0.1 -- <input>`，由 mpv 的 `image` 视频输出
-/// 将首帧写为 JPEG（默认 `00000001.jpg`），再把抽出的帧交给
-/// [`generate_thumbnail_from_image_file`] 做解码/缩放/编码，产出 `thumb_{path_hex}.jpg`。
+/// 将首帧写为 JPEG（默认 `00000001.jpg`），再在输出目录中查找该帧文件。
 ///
-/// 每次调用使用唯一的临时输出目录（`_mpv_tmp_{path_hex}_{counter}_{nanos}`），
-/// 避免壳后台与 UI 按需生成并发时互相覆盖；临时目录由 [`TmpDirGuard`] RAII 守卫在
-/// 所有返回路径（成功 / 失败 / `?` 提前返回）自动清理。
+/// 每次调用在 `output_root` 下创建唯一的临时输出目录
+/// （`_mpv_tmp_{path_hex}_{counter}_{nanos}`），避免并发调用互相覆盖。临时目录由
+/// 返回的 [`TmpDirGuard`] RAII 守卫持有：**调用方必须在消费完帧文件后再让其 drop**，
+/// 由守卫在所有返回路径（成功 / 失败 / `?` 提前返回）best-effort 清理临时目录。
 ///
-/// # 参数
-/// - `file_path`: 源视频文件路径
-/// - `thumbnail_dir`: 缩略图输出目录
+/// 抽帧与落盘解耦，供视频缩略图与开机首帧缓存两条路径共用。
 ///
 /// # 错误
 /// - mpv 调用失败（非零退出码 / IO 错误）→ `MirrorStarError::ImageDecode`（含 stderr 摘要）
 /// - mpv 未产出帧文件 → `MirrorStarError::ImageDecode`
-/// - 帧文件解码/缩放/落盘失败 → 透传 `generate_thumbnail_from_image_file` 的错误
-fn generate_video_thumbnail_via_mpv(
+fn extract_video_first_frame(
     file_path: &str,
-    thumbnail_dir: &Path,
-) -> Result<String, MirrorStarError> {
-    // 显式创建缩略图目录（mpv 会自行创建 outdir，但此处更稳妥；同时保证被测函数
-    // 独立调用时目录就绪）。
-    std::fs::create_dir_all(thumbnail_dir)?;
-
+    output_root: &Path,
+) -> Result<(PathBuf, TmpDirGuard), MirrorStarError> {
     let mpv_exe = resolve_mpv_executable();
 
     // 本次调用唯一的临时输出目录，避免并发互相覆盖（counter + nanos，见
@@ -471,7 +467,7 @@ fn generate_video_thumbnail_via_mpv(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let tmp_dir = thumbnail_dir.join(format!(
+    let tmp_dir = output_root.join(format!(
         "_mpv_tmp_{}_{}_{}",
         path_to_hex(Path::new(file_path)),
         counter,
@@ -480,7 +476,7 @@ fn generate_video_thumbnail_via_mpv(
     std::fs::create_dir_all(&tmp_dir)?;
 
     // RAII 守卫：无论成功/失败/`?` 提前返回，临时目录都会被 best-effort 清理。
-    let _dir_guard = TmpDirGuard::new(tmp_dir.clone());
+    let dir_guard = TmpDirGuard::new(tmp_dir.clone());
 
     // 路径转义：以 `-` 开头的源路径加 `./` 前缀，防止被误解析为 CLI 选项。
     let safe_input = escape_cli_input(file_path);
@@ -521,6 +517,34 @@ fn generate_video_thumbnail_via_mpv(
         ))
     })?;
 
+    Ok((frame_path, dir_guard))
+}
+
+/// 使用随包 mpv 抽取视频首帧生成缩略图（唯一后端实现）
+///
+/// 调用 [`extract_video_first_frame`] 抽帧，再把抽出的帧交给
+/// [`generate_thumbnail_from_image_file`] 做解码/缩放/编码，产出
+/// `thumb_{path_hex}.jpg`。临时目录由 [`TmpDirGuard`] 在本函数返回前自动清理。
+///
+/// # 参数
+/// - `file_path`: 源视频文件路径
+/// - `thumbnail_dir`: 缩略图输出目录
+///
+/// # 错误
+/// - mpv 调用失败（非零退出码 / IO 错误）→ `MirrorStarError::ImageDecode`（含 stderr 摘要）
+/// - mpv 未产出帧文件 → `MirrorStarError::ImageDecode`
+/// - 帧文件解码/缩放/落盘失败 → 透传 `generate_thumbnail_from_image_file` 的错误
+fn generate_video_thumbnail_via_mpv(
+    file_path: &str,
+    thumbnail_dir: &Path,
+) -> Result<String, MirrorStarError> {
+    // 显式创建缩略图目录（mpv 会自行创建 outdir，但此处更稳妥；同时保证被测函数
+    // 独立调用时目录就绪）。
+    std::fs::create_dir_all(thumbnail_dir)?;
+
+    // 守卫在帧文件被消费后再 drop，确保临时目录内的帧文件在读完后才清理。
+    let (frame_path, _dir_guard) = extract_video_first_frame(file_path, thumbnail_dir)?;
+
     // 复用统一解码/缩放/编码逻辑，产出 thumb_{path_hex}.jpg。
     generate_thumbnail_from_image_file(&frame_path, file_path, thumbnail_dir)
 }
@@ -555,6 +579,319 @@ pub fn generate_video_thumbnail(
     }
 
     generate_video_thumbnail_via_mpv(file_path, thumbnail_dir)
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// 开机静态壁纸首帧缓存
+// ════════════════════════════════════════════════════════════════════════════
+//
+// 视频壁纸应用成功后缓存其首帧，供下次开机时作为静态壁纸使用。本模块只负责
+// 生成缓存文件与路径工具，不涉及任何系统壁纸写入（由调用方负责）。
+
+/// 开机首帧缓存目录名（位于 `data_root()` 下）
+pub const BOOT_FRAME_DIR_NAME: &str = "boot_frames";
+
+/// 开机首帧缓存长边上限（像素）：仅等比缩小，不放大
+const BOOT_FRAME_MAX_EDGE: u32 = 3840;
+
+/// 开机首帧 JPEG 编码质量（1-100）
+const BOOT_FRAME_JPEG_QUALITY: u8 = 90;
+
+/// 返回开机首帧缓存目录 `data_root()/boot_frames`
+fn boot_frame_dir() -> PathBuf {
+    crate::config::manager::data_root().join(BOOT_FRAME_DIR_NAME)
+}
+
+/// 源路径对应的开机首帧缓存文件名 `boot_{path_hex}.jpg`
+fn boot_frame_name_from_path(source_path: &Path) -> String {
+    format!("boot_{}.jpg", path_to_hex(source_path))
+}
+
+/// 返回源文件对应的开机首帧缓存**绝对路径**
+///
+/// 路径为 `data_root()/boot_frames/boot_{path_hex}.jpg`，与
+/// [`generate_boot_frame`] 实际写入的路径完全一致（同一源路径 → 同一缓存文件），
+/// 调用方可用它探测缓存是否存在。
+///
+/// # 返回
+///
+/// - `file_path` 为空字符串时返回 `None`
+/// - 否则返回缓存文件的绝对路径（不保证文件已存在）
+pub fn boot_frame_cache_path(file_path: &str) -> Option<PathBuf> {
+    if file_path.is_empty() {
+        return None;
+    }
+    Some(boot_frame_dir().join(boot_frame_name_from_path(Path::new(file_path))))
+}
+
+/// 路径比较用归一化：统一分隔符为 `/`、去掉末尾分隔符，Windows 上忽略大小写
+fn normalize_path_for_compare(path: &Path) -> String {
+    let unified = path.to_string_lossy().replace('\\', "/");
+    let trimmed = unified.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 判断文件名是否为开机首帧缓存命名
+///
+/// 格式为 `boot_` + 恰好 16 个 ASCII hex 字符 + `.jpg`（忽略大小写），与
+/// [`boot_frame_name_from_path`] 生成的 `boot_{path_hex}.jpg` 一致。校验文件名可避免
+/// 把同目录下其它 `boot_*` 命名的文件（如 `boot_abc.jpg`、`boot_0123.jpg`）误判为
+/// 首帧缓存。
+fn is_boot_frame_file_name(name: &str) -> bool {
+    const PREFIX: &str = "boot_";
+    const EXT: &str = ".jpg";
+
+    let lower = name.to_ascii_lowercase();
+    let Some(hex) = lower
+        .strip_prefix(PREFIX)
+        .and_then(|rest| rest.strip_suffix(EXT))
+    else {
+        return false;
+    };
+    hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 判断 `path` 是否为 `dir` 下的开机首帧缓存文件
+///
+/// 要求文件名符合 [`is_boot_frame_file_name`]，且父目录正好是 `dir`（归一化分隔符与
+/// 大小写，Windows 上忽略大小写），因此 `boot_frames_backup` 这类相似前缀目录不会被
+/// 误判为 `boot_frames`。
+fn is_boot_frame_path_in(dir: &Path, path: &str) -> bool {
+    let p = Path::new(path);
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_boot_frame_file_name(name) {
+        return false;
+    }
+    match p.parent() {
+        Some(parent) => normalize_path_for_compare(parent) == normalize_path_for_compare(dir),
+        None => false,
+    }
+}
+
+/// 判断 `path` 是否为开机首帧缓存文件
+///
+/// 判定条件（需同时满足）：
+/// 1. 文件名符合 `boot_{16 位 hex}.jpg`（见 [`is_boot_frame_file_name`]）
+/// 2. 父目录等于 `data_root()/boot_frames`，**或**父目录名本身等于
+///    [`BOOT_FRAME_DIR_NAME`]（忽略大小写）
+///
+/// 第 2 点的宽松分支用于便携版数据根在两次启动间变化（如安装目录 ↔ 便携目录）的场景：
+/// 此时旧首帧缓存的父目录仍是 `boot_frames`，仍应识别为首帧缓存，避免托盘退出时把
+/// 首帧图当成用户原壁纸恢复。
+///
+/// 用于调用方区分「开机首帧缓存」与普通缩略图/用户壁纸路径。
+pub fn is_boot_frame_path(path: &str) -> bool {
+    // 常规场景：父目录正好是当前 data_root()/boot_frames
+    if is_boot_frame_path_in(&boot_frame_dir(), path) {
+        return true;
+    }
+    // 数据根变化（便携版）：父目录名本身即 boot_frames，仍需识别文件名
+    let p = Path::new(path);
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_boot_frame_file_name(name) {
+        return false;
+    }
+    p.parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(BOOT_FRAME_DIR_NAME))
+}
+
+/// 正在生成开机首帧的源路径集合（进程内并发去重）
+static BOOT_FRAME_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+/// 开机首帧生成并发去重守卫：drop 时把源路径从 in-flight 集合移除
+struct BootFrameInflightGuard {
+    key: String,
+}
+
+impl Drop for BootFrameInflightGuard {
+    fn drop(&mut self) {
+        if let Some(inflight) = BOOT_FRAME_INFLIGHT.get() {
+            // 锁中毒时无法清理，仅影响后续去重精度，忽略即可
+            if let Ok(mut set) = inflight.lock() {
+                set.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// 尝试登记 `key` 的 in-flight 状态；同源已登记时返回 `None`
+fn try_acquire_boot_frame_inflight(key: &str) -> Option<BootFrameInflightGuard> {
+    let inflight = BOOT_FRAME_INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+    // 锁中毒时恢复内部数据继续使用（去重信息可安全重建）
+    let mut set = inflight.lock().unwrap_or_else(|e| e.into_inner());
+    if !set.insert(key.to_string()) {
+        return None;
+    }
+    Some(BootFrameInflightGuard {
+        key: key.to_string(),
+    })
+}
+
+/// 判断缓存是否可复用：目标存在且不早于源文件修改时间
+///
+/// 源文件元数据不可用时（如测试用的 lavfi 输入）按缓存有效处理：无法判断新鲜度时
+/// 复用已有缓存，比重复启动 mpv 更合适。
+fn boot_frame_cache_is_fresh(cache: &Path, source: &Path) -> bool {
+    let Ok(cache_meta) = std::fs::metadata(cache) else {
+        return false;
+    };
+    if !cache_meta.is_file() {
+        return false;
+    }
+    let Ok(cache_mtime) = cache_meta.modified() else {
+        return false;
+    };
+    match std::fs::metadata(source).and_then(|m| m.modified()) {
+        Ok(source_mtime) => cache_mtime >= source_mtime,
+        Err(_) => true,
+    }
+}
+
+/// 为视频源生成/复用开机首帧缓存，返回缓存文件绝对路径
+///
+/// 用于视频壁纸应用成功后缓存首帧，供下次开机作为静态壁纸使用。
+///
+/// # 行为
+///
+/// - 拒绝含 `://` 的非本地路径（`MirrorStarError::InvalidPath`）
+/// - 缓存已存在且不早于源文件修改时间 → 直接返回路径，不启动 mpv
+/// - 否则用随包 mpv 抽帧，等比缩放到长边 ≤ 3840（不放大）后以 JPEG 质量 90
+///   原子落盘到 `data_root()/boot_frames/boot_{path_hex}.jpg`
+/// - 进程内对同一源路径并发去重：同源已在生成且缓存尚不存在时返回错误，
+///   调用方可 best-effort 忽略
+///
+/// # 错误
+///
+/// - 非本地路径 → `MirrorStarError::InvalidPath`
+/// - mpv / 解码 / 编码 / 落盘失败 → `MirrorStarError::ImageDecode` / `Io`
+pub fn generate_boot_frame(file_path: &str) -> Result<String, MirrorStarError> {
+    // C-013：与视频缩略图一致，拒绝含 '://' 的路径以防协议注入
+    if file_path.contains("://") {
+        return Err(MirrorStarError::InvalidPath {
+            reason: format!(
+                "generate_boot_frame 拒绝非本地路径（含 '://'）：{}",
+                file_path
+            ),
+        });
+    }
+    generate_boot_frame_in(file_path, &boot_frame_dir())
+}
+
+/// 在指定目录生成开机首帧缓存（内部实现，供测试注入临时目录）
+fn generate_boot_frame_in(file_path: &str, output_dir: &Path) -> Result<String, MirrorStarError> {
+    std::fs::create_dir_all(output_dir)?;
+
+    let source = Path::new(file_path);
+    let target = output_dir.join(boot_frame_name_from_path(source));
+
+    // 缓存命中直接复用，避免开机场景重复启动 mpv
+    if boot_frame_cache_is_fresh(&target, source) {
+        return Ok(target.to_string_lossy().into_owned());
+    }
+
+    // 进程内并发去重：同源已在生成时，若已落盘则复用，否则返回可忽略的错误
+    let Some(_inflight) = try_acquire_boot_frame_inflight(file_path) else {
+        if boot_frame_cache_is_fresh(&target, source) {
+            return Ok(target.to_string_lossy().into_owned());
+        }
+        return Err(MirrorStarError::ImageDecode(format!(
+            "开机首帧正在生成中，跳过重复请求: {}",
+            file_path
+        )));
+    };
+
+    // 二次校验缓存新鲜度：登记成功到开始抽帧之间，前一个生产者可能已落盘并释放
+    // in-flight 标记，此时直接复用其产物，避免重复启动 mpv。
+    if boot_frame_cache_is_fresh(&target, source) {
+        return Ok(target.to_string_lossy().into_owned());
+    }
+
+    // 守卫持有到函数结束：帧文件编码完成后再清理临时目录
+    let (frame_path, _dir_guard) = extract_video_first_frame(file_path, output_dir)?;
+
+    // 与 `generate_thumbnail_from_image_file` 一致：解码前设置尺寸/分配上限，防止
+    // 解压炸弹在尺寸检查执行前就把超大像素缓冲读入内存（OOM）。后续尺寸与像素缓冲
+    // 检查保留作为双重防护。
+    let mut limits = image::Limits::no_limits();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODED_PIXEL_BUFFER_SIZE);
+    let mut reader = image::ImageReader::open(&frame_path)?.with_guessed_format()?;
+    reader.limits(limits);
+    let img = reader.decode()?;
+    let (orig_w, orig_h) = img.dimensions();
+
+    // SEC-003：显式尺寸上限（limits 已拦截，此处保留以给出更明确的错误文案）
+    if orig_w > MAX_IMAGE_DIMENSION || orig_h > MAX_IMAGE_DIMENSION {
+        return Err(MirrorStarError::ImageDecode(format!(
+            "图像尺寸超过 {}x{} 上限（当前 {}x{}）",
+            MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION, orig_w, orig_h
+        )));
+    }
+    // C06：解码后像素缓冲区上限（width * height * 4 ≤ 200MB）
+    check_decoded_pixel_buffer_size(orig_w, orig_h)?;
+
+    // 长边超过上限时等比缩小（不放大）；Lanczos3 保证全屏静态壁纸的画质
+    let long_edge = orig_w.max(orig_h);
+    let scaled = if long_edge > BOOT_FRAME_MAX_EDGE {
+        let scale = BOOT_FRAME_MAX_EDGE as f64 / long_edge as f64;
+        let dw = ((orig_w as f64 * scale).round() as u32).max(1);
+        let dh = ((orig_h as f64 * scale).round() as u32).max(1);
+        img.resize(dw, dh, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let rgb = scaled.to_rgb8();
+    let (new_w, new_h) = rgb.dimensions();
+
+    // 原子落盘：先写同目录唯一临时文件，再 rename 替换最终文件
+    // （同卷 rename 具原子性，Windows 下为 replace-existing 语义）。
+    let boot_name = boot_frame_name_from_path(source);
+    let tmp_path = output_dir.join(format!(
+        ".{}.{}.{}.tmp",
+        boot_name,
+        std::process::id(),
+        TMP_FRAME_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _tmp_guard = TmpFileGuard(tmp_path.clone());
+
+    let file = std::fs::File::create(&tmp_path)?;
+    let mut writer = BufWriter::new(file);
+    let encoder = JpegEncoder::new_with_quality(&mut writer, BOOT_FRAME_JPEG_QUALITY);
+    encoder.write_image(rgb.as_raw(), new_w, new_h, image::ExtendedColorType::Rgb8)?;
+    writer.flush()?;
+    let file = writer
+        .into_inner()
+        .map_err(|e| MirrorStarError::Io(e.into_error()))?;
+    file.sync_all()?;
+
+    // 原子替换：Windows 的 `std::fs::rename` 使用 replace-existing 语义，可直接
+    // 覆盖已存在的目标文件，无需先删除。即使因共享冲突/权限仍失败，也保留旧缓存
+    // ——旧缓存可能正被系统壁纸引用，删除它比保留更危险（错误向上传播，调用方
+    // best-effort 忽略）。
+    std::fs::rename(&tmp_path, &target)?;
+
+    let bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+    tracing::info!(
+        source_path = file_path,
+        boot_frame_path = %target.display(),
+        width = new_w,
+        height = new_h,
+        bytes,
+        "开机首帧缓存已生成"
+    );
+
+    Ok(target.to_string_lossy().into_owned())
 }
 
 /// 探测图片格式并返回对应的 image crate `ImageFormat`
@@ -1359,6 +1696,170 @@ mod tests {
             "父目录应以 thumbnails 结尾，实际: {}",
             p.display()
         );
+    }
+
+    // ── 开机首帧缓存 ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn boot_frame_cache_path_stable_for_same_path() {
+        let p1 = boot_frame_cache_path("/wallpapers/video.mp4");
+        let p2 = boot_frame_cache_path("/wallpapers/video.mp4");
+        assert!(p1.is_some(), "非空路径应返回 Some");
+        assert_eq!(p1, p2, "同一路径两次调用应返回相同缓存路径");
+        assert_eq!(boot_frame_cache_path(""), None, "空字符串应返回 None");
+    }
+
+    #[test]
+    fn boot_frame_cache_path_differs_for_different_paths() {
+        let p1 = boot_frame_cache_path("/wallpapers/a.mp4").unwrap();
+        let p2 = boot_frame_cache_path("/wallpapers/b.mp4").unwrap();
+        assert_ne!(p1, p2, "不同路径应返回不同缓存路径");
+        assert_eq!(
+            p1.parent().unwrap().file_name().unwrap().to_str().unwrap(),
+            BOOT_FRAME_DIR_NAME,
+            "缓存父目录应为 {}，实际: {}",
+            BOOT_FRAME_DIR_NAME,
+            p1.display()
+        );
+        assert!(
+            p1.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("boot_"),
+            "缓存文件名应以 boot_ 开头: {}",
+            p1.display()
+        );
+    }
+
+    #[test]
+    fn is_boot_frame_path_in_matches_only_direct_child() {
+        let dir = Path::new("/data/boot_frames");
+        // 直接子文件（文件名符合 boot_{16 位 hex}.jpg）
+        assert!(is_boot_frame_path_in(
+            dir,
+            "/data/boot_frames/boot_0123456789abcdef.jpg"
+        ));
+        // 其他目录
+        assert!(!is_boot_frame_path_in(
+            dir,
+            "/data/thumbnails/boot_0123456789abcdef.jpg"
+        ));
+        // 相似前缀目录（不能因前缀相同而误判）
+        assert!(!is_boot_frame_path_in(
+            dir,
+            "/data/boot_frames_backup/boot_0123456789abcdef.jpg"
+        ));
+        // 子目录下的文件（父目录不是 boot_frames 本身）
+        assert!(!is_boot_frame_path_in(
+            dir,
+            "/data/boot_frames/sub/boot_0123456789abcdef.jpg"
+        ));
+        // 无父目录的相对文件名
+        assert!(!is_boot_frame_path_in(dir, "boot_0123456789abcdef.jpg"));
+    }
+
+    #[test]
+    fn is_boot_frame_file_name_requires_prefix_hex_and_jpg() {
+        // 合法：boot_ + 16 位 hex + .jpg（大小写不敏感）
+        assert!(is_boot_frame_file_name("boot_0123456789abcdef.jpg"));
+        assert!(is_boot_frame_file_name("boot_0123456789ABCDEF.JPG"));
+        // 不合法：前缀/长度/字符/扩展名不符
+        assert!(!is_boot_frame_file_name("not_boot.jpg"));
+        assert!(!is_boot_frame_file_name("boot_xyz.jpg"));
+        assert!(!is_boot_frame_file_name("boot_0123.jpg"));
+        assert!(!is_boot_frame_file_name("boot_0123456789abcdef.png"));
+        assert!(!is_boot_frame_file_name("thumb_0123456789abcdef.jpg"));
+    }
+
+    #[test]
+    fn is_boot_frame_path_recognizes_boot_frames_dirs() {
+        // 当前 data_root()/boot_frames 下的缓存
+        let current = boot_frame_dir().join("boot_0123456789abcdef.jpg");
+        assert!(
+            is_boot_frame_path(&current.to_string_lossy()),
+            "data_root()/boot_frames 下的首帧缓存应被识别: {}",
+            current.display()
+        );
+
+        // 数据根变化（便携版）：另一基目录下的 boot_frames 仍应识别
+        assert!(
+            is_boot_frame_path("/portable/data/boot_frames/boot_0123456789abcdef.jpg"),
+            "数据根变化后的 boot_frames 目录应被识别"
+        );
+
+        // 相似前缀目录不应误判
+        assert!(
+            !is_boot_frame_path("/portable/data/boot_frames_backup/boot_0123456789abcdef.jpg"),
+            "boot_frames_backup 不应被识别为首帧缓存"
+        );
+
+        // 同目录下文件名不符合命名规则的不应误判
+        assert!(!is_boot_frame_path(
+            "/portable/data/boot_frames/not_boot.jpg"
+        ));
+        assert!(!is_boot_frame_path(
+            "/portable/data/boot_frames/boot_xyz.jpg"
+        ));
+        assert!(!is_boot_frame_path(
+            "/portable/data/boot_frames/boot_0123.jpg"
+        ));
+
+        // 不存在父目录的裸文件名不应误判
+        assert!(!is_boot_frame_path("boot_0123456789abcdef.jpg"));
+    }
+
+    #[test]
+    fn generate_boot_frame_in_generates_and_reuses_cache() {
+        // 能力探测：未随包分发/未找到 mpv 时跳过（测试仍通过）
+        if !resolve_mpv_executable().exists() {
+            eprintln!("跳过：未找到随包 mpv");
+            return;
+        }
+
+        // 使用临时目录，避免写入真实用户 data_root
+        let dir =
+            std::env::temp_dir().join(format!("mirrorstar_boot_frame_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let boot_dir = dir.join(BOOT_FRAME_DIR_NAME);
+        std::fs::create_dir_all(&boot_dir).unwrap();
+
+        let path =
+            generate_boot_frame_in(MPV_LAVFI_INPUT, &boot_dir).expect("应能生成开机首帧缓存");
+        let frame_path = PathBuf::from(&path);
+        assert!(frame_path.exists(), "首帧缓存文件应存在: {}", path);
+        assert!(
+            is_boot_frame_path_in(&boot_dir, &path),
+            "缓存文件应位于 {}，实际: {}",
+            boot_dir.display(),
+            path
+        );
+
+        let img = image::open(&frame_path).expect("首帧缓存应可被 image::open 解码");
+        let (w, h) = img.dimensions();
+        assert!(
+            w.max(h) <= BOOT_FRAME_MAX_EDGE,
+            "长边 {} 应 <= {}，实际 {}x{}",
+            w.max(h),
+            BOOT_FRAME_MAX_EDGE,
+            w,
+            h
+        );
+
+        // 第二次调用应复用缓存（不启动 mpv、不新增缓存文件）
+        let path2 = generate_boot_frame_in(MPV_LAVFI_INPUT, &boot_dir).unwrap();
+        assert_eq!(path, path2, "同一源应复用同一缓存文件");
+        let cache_count = std::fs::read_dir(&boot_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("boot_"))
+            .count();
+        assert_eq!(cache_count, 1, "复用不应产生第二份缓存文件");
+        assert!(
+            !has_mpv_tmp_residue(&boot_dir),
+            "mpv 临时目录应被清理，不应有 _mpv_tmp_* 残留"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── 原子落盘 ──────────────────────────────────────────────────────────────

@@ -2528,6 +2528,19 @@ impl WallpaperEngine {
         !self.wallpaper_mode.is_empty()
     }
 
+    /// 是否存在仍存活的壁纸窗口（`hwnd()` 非空且 `IsWindow` 为真）。
+    ///
+    /// 用于视频全屏 terminate 后判定桌面是否已无任何动态窗口，以决定能否安全写
+    /// 系统静态壁纸：全屏处置对视频走 `pause_for_fullscreen` → `terminate` 销毁宿主
+    /// 窗口后 `hwnd()` 返回 `None`；图片 / GIF 仅暂停，窗口仍存活。
+    ///
+    /// 不获取任何锁：调用方（`terminate_all_fast_blocking`）已持有 engine 锁。
+    pub fn has_live_wallpaper_window(&self) -> bool {
+        self.wallpapers
+            .values()
+            .any(|r| r.hwnd().is_some_and(|h| unsafe { IsWindow(h).as_bool() }))
+    }
+
     /// 内部清理：关闭所有壁纸、恢复桌面、清除快速路径发送端
     ///
     /// `shutdown()` 和 `Drop` 都调用此方法，确保一致的清理行为。
@@ -3225,6 +3238,32 @@ mod tests {
             engine.gif_balanced_keep_frames(),
             DEFAULT_BALANCED_KEEP_FRAMES,
             "GIF 保留帧数应为默认值"
+        );
+    }
+
+    // ========== has_live_wallpaper_window 测试 ==========
+
+    #[test]
+    fn has_live_wallpaper_window_false_when_no_wallpaper() {
+        // 无任何渲染器 → 桌面无动态窗口，可安全写系统静态壁纸
+        let engine = create_test_engine();
+        assert!(
+            !engine.has_live_wallpaper_window(),
+            "空 wallpapers 时不应存在存活壁纸窗口"
+        );
+    }
+
+    #[test]
+    fn has_live_wallpaper_window_false_when_renderer_hwnd_none() {
+        // 渲染器存在但 hwnd 为 None（视频 terminate 后 / 尚未嵌入）→ 无存活窗口
+        let mut engine = create_test_engine();
+        let (renderer, _shared) = MockRenderer::new();
+        engine
+            .wallpapers
+            .insert("monitor_0".to_string(), Box::new(renderer));
+        assert!(
+            !engine.has_live_wallpaper_window(),
+            "hwnd() 为 None 的渲染器不应被判定为存活窗口"
         );
     }
 

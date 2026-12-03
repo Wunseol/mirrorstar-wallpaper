@@ -334,6 +334,64 @@ WebRenderer（web.rs）→ 以 `--wp-proc` 模式启动壳进程自身 → 子�
 
 ***
 
+## 6. 视频首帧开机静态壁纸
+
+**目标**：应用开机自启前、以及动态壁纸窗口消失（全屏 terminate、系统关机）时，桌面显示当前视频壁纸的首帧，而不是用户原壁纸或黑屏；托盘退出仍恢复用户真正的原壁纸。
+
+### 6.1 首帧缓存
+
+- **触发**：视频壁纸成功应用后（手动设置 / 轮切 / 开机恢复），异步用随包 mpv 抽取约 0.1s 的帧，等比缩放到长边 ≤ 3840（不放大），以 JPEG（质量 90）落盘到 `data_root/boot_frames/boot_{path_hex}.jpg`（`path_hex` 为 16 位十六进制路径哈希）。
+- **写入**：同目录唯一临时文件 + `rename` 原子替换；缓存不早于源文件修改时间时直接复用，同一源路径的并发请求在进程内去重。原子替换失败时**保留旧缓存**，不删除可能正被系统壁纸引用的文件（错误向上传播，调用方 best-effort 忽略）。
+- **解码防护**：与缩略图一致，解码前设置尺寸与分配上限（单边 ≤ 20000 像素、解码像素缓冲 ≤ 200MB），并保留显式尺寸 / 缓冲二次校验，避免解压炸弹在检查前把超大缓冲读入内存。
+- **范围**：仅 `Video`；GIF / 网页不生成首帧。
+- **容错**：生成失败仅记日志，不影响视频播放；写入前会再次校验缓存文件是否存在。
+- **路径识别**：`is_boot_frame_path` 按 `boot_frames/boot_{16hex}.jpg` 命名（忽略大小写）识别首帧缓存，父目录名为 `boot_frames` 即可，兼容便携版数据根在两次启动间变化，避免托盘退出时把首帧图当成用户原壁纸恢复。
+- **生命周期**：缓存文件不随壁纸条目删除而清理——系统壁纸可能仍指向该文件，删除会导致桌面壁纸失效。
+
+### 6.2 运行时跟踪
+
+- 只跟踪**主屏当前视频首帧**：PerMonitor 布局取主屏单元，AllSame / Span 全局编排取全局单元。
+- 跟踪项记录显示器、壁纸条目、首帧缓存路径与该屏缩放模式；主屏切到非视频壁纸时清除跟踪，避免 Explorer 自愈或关机时写入过期首帧。
+- **删除同步**：删除的正是当前跟踪的视频壁纸时清除跟踪；若跟踪被清除且删除后已无任何壁纸，则恢复用户原壁纸，避免桌面停留在已删除壁纸的首帧。首帧缓存文件仍保留不删除。
+
+### 6.3 三个安全写入时机
+
+写入分两类：**注册表持久化**（`persist_native_wallpaper`，只写 `WallPaperStyle` / `TileWallpaper` / `WallPaper`，不调用 `SystemParametersInfoW`、不广播 `WM_SETTINGCHANGE`，不触发桌面重建 / WorkerW 销毁，注册表值在下次桌面初始化时生效）与**立即刷新**（`SPI_SETDESKWALLPAPER`，会重建桌面壁纸承载层，因此只在"本进程没有存活的动态壁纸窗口"时使用）。当前只有视频全屏 terminate 使用立即刷新：
+
+| 时机 | 写入方式 | 前置条件 | 为什么安全 |
+|------|----------|----------|------------|
+| 应用启动，`apply_boot` 之前 | 注册表持久化（`persist_native_wallpaper`） | 主屏单元当前壁纸条目为 Video 且首帧缓存已存在 | 只写注册表，不触发桌面重建 / WorkerW 销毁；本进程尚无动态壁纸窗口；缩放模式取该屏配置，缺省 `Fill`；注册表值在下次桌面初始化时生效 |
+| 视频全屏 terminate 之后 | `SPI_SETDESKWALLPAPER`（唯一的自动立即刷新时机） | `has_live_wallpaper_window() == false`，且释放引擎锁后用 `try_lock` 二次校验仍无存活壁纸窗口；主屏未在本次终止中失败、缓存存在 | `VideoRenderer::terminate` 内的 `shutdown_host()` 已销毁视频宿主窗口；`try_lock` 取不到锁（并发恢复 / 切换进行中）或已有存活窗口即跳过，避免与全屏恢复竞态；写入在 engine 锁释放后执行，避免持锁阻塞其它命令 |
+| 系统关机 / 注销（`WM_QUERYENDSESSION`） | 注册表持久化（`persist_native_wallpaper`） | 跟踪存在且缓存存在 | 独立线程写入 + 主线程 ≤2s 有界等待，不获取 engine 锁、不广播 `WM_SETTINGCHANGE`，避免在关机消息泵中自阻塞与 WorkerW 重建；若 `ExitRequested` 清理恢复了原壁纸，清理末尾再写回首帧并清除会话结束标志 |
+
+### 6.4 托盘退出与跨会话原壁纸
+
+- 用户真正的原壁纸持久化到 `data_root/original_wallpaper.txt`（原子写）。
+- 启动时通过 `SPI_GETDESKWALLPAPER` 读取当前系统壁纸：若不是首帧缓存路径，视为用户当前壁纸并更新持久化值；若是首帧缓存，则保留已有持久化值，避免把首帧当成原壁纸。
+- `SPI_GETDESKWALLPAPER` 返回空（幻灯片 / 纯色 / Windows 聚焦等非经典桌面）时视为无原壁纸，**不复活**历史持久化值，保持原有 `refresh_desktop` 语义。
+- 托盘退出恢复该持久化的原壁纸；关机 / 注销路径在清理末尾通过注册表持久化写回首帧（不广播 `WM_SETTINGCHANGE`），使下次开机前桌面仍停留在首帧画面。若关机 / 注销被取消，则清除会话结束标志，之后托盘退出仍恢复原壁纸。
+
+### 6.5 限制与非目标
+
+- **启动 / 关机只做注册表持久化**：不调用 `SPI_SETDESKWALLPAPER`，当前会话的桌面视觉由动态壁纸覆盖，注册表值在下次桌面初始化时才生效；只有视频全屏 terminate 后才立即刷新静态壁纸。
+- **不在每次轮切 / 切换完成后立即写系统壁纸**：Win11 raised desktop 下 `SPI_SETDESKWALLPAPER` 会重建 WorkerW / 桌面壁纸承载层，可能打掉正在播放的动态壁纸窗口；轮切只更新首帧缓存与跟踪。
+- **异常断电 / 崩溃**：无法执行关机钩子，下次开机会显示上一次安全写入的首帧——仍是首帧，但可能不是最新一张。
+- **多屏**：以"主屏首帧铺满全部屏"的单张系统壁纸呈现，不做按屏合成。
+- **GIF / 网页**：不生成首帧、不写入。
+
+### 6.6 涉及代码
+
+| 文件 | 职责 |
+|------|------|
+| `crates/mirrorstar-core/src/config/thumbnail.rs` | 首帧缓存生成（mpv 抽帧、缩放、JPEG 编码、原子落盘）与缓存路径工具 |
+| `crates/mirrorstar-core/src/desktop/mod.rs` | 原壁纸解析与持久化（`original_wallpaper.txt`），启动时区分首帧缓存 |
+| `src-tauri/src/state.rs` | 运行时首帧跟踪、无锁写入、会话结束有界写入 |
+| `src-tauri/src/scheduler.rs` | 启动期在 `apply_boot` 之前写入首帧 |
+| `src-tauri/src/commands/wallpaper.rs` | 视频壁纸设置成功后更新 / 清除跟踪 |
+| `src-tauri/src/platform/explorer.rs` | 接收 `WM_QUERYENDSESSION` 并触发会话结束写入 |
+
+***
+
 **相关文档：**
 
 - [架构与技术栈总览](./01-架构与技术栈总览-Architecture-and-Tech-Stack-Overview.md)

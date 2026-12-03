@@ -72,6 +72,8 @@ pub mod window;
 pub mod worker_w;
 
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{GetLastError, BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -85,6 +87,113 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::settings::Arrangement;
 use crate::config::DisplayInfo;
 use crate::MirrorStarError;
+
+/// 原始系统壁纸持久化文件名（位于 `data_root()` 下）
+///
+/// 视频壁纸首帧作为开机静态壁纸后，`get_system_wallpaper()` 读到的是首帧缓存路径
+/// 而非用户真正的原壁纸。把真正的原壁纸持久化到本文件，供下次启动时识别并复用，
+/// 避免托盘退出恢复的是首帧图。
+const ORIGINAL_WALLPAPER_FILE: &str = "original_wallpaper.txt";
+
+/// 原壁纸持久化临时文件命名的进程内唯一计数器
+///
+/// 原子写采用"同目录唯一临时文件 → rename"，计数器保证进程内并发调用时临时文件名
+/// 不冲突（进程间由 pid 区分）。
+static ORIGINAL_WALLPAPER_TMP_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// 返回 `dir` 下的原壁纸持久化文件路径
+fn original_wallpaper_file_in(dir: &Path) -> PathBuf {
+    dir.join(ORIGINAL_WALLPAPER_FILE)
+}
+
+/// 读取 `dir` 下已持久化的原壁纸路径（best-effort）
+///
+/// 读取失败、内容非 UTF-8 或 trim 后为空 → `None`（不 panic）。
+fn load_persisted_original_wallpaper_in(dir: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(original_wallpaper_file_in(dir)).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// best-effort 持久化原壁纸路径（原子写）
+///
+/// 内容与已持久化值相同时直接返回，避免每次启动都同步写文件 + fsync。
+/// 否则先写同目录唯一临时文件 `original_wallpaper.txt.tmp.{pid}.{counter}`，再 rename
+/// 覆盖目标；Windows 上 rename 到已存在目标会失败，故失败时先删除目标再 rename。
+/// 任何失败仅记 `warn`，不影响调用方流程（持久化是尽力而为的旁路能力）。
+fn persist_original_wallpaper_in(dir: &Path, path: &str) {
+    // 内容未变时跳过写入：持久化值通常在多次启动间保持一致，跳过可省去
+    // create + write + fsync + rename 的同步磁盘开销。
+    if load_persisted_original_wallpaper_in(dir).as_deref() == Some(path) {
+        return;
+    }
+
+    let target = original_wallpaper_file_in(dir);
+    let tmp_path = dir.join(format!(
+        "{}.tmp.{}.{}",
+        ORIGINAL_WALLPAPER_FILE,
+        std::process::id(),
+        ORIGINAL_WALLPAPER_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+
+    let result = (|| -> std::io::Result<()> {
+        // 目录缺失时（如首次启动尚未创建 data_root）尽力补齐
+        std::fs::create_dir_all(dir)?;
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(path.as_bytes())?;
+        // sync_all 确保数据落盘后才 rename，读者不会读到半成品
+        file.sync_all()?;
+        drop(file);
+        if std::fs::rename(&tmp_path, &target).is_err() {
+            // Windows 目标已存在时 rename 失败，先删后 rename（幂等替换）
+            let _ = std::fs::remove_file(&target);
+            std::fs::rename(&tmp_path, &target)?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = result {
+        // 失败时清理可能残留的临时文件
+        let _ = std::fs::remove_file(&tmp_path);
+        tracing::warn!(
+            dir = %dir.display(),
+            error = %e,
+            "持久化原始系统壁纸失败"
+        );
+    }
+}
+
+/// 解析应保存的"真正的"原始系统壁纸
+///
+/// - `current` 为 `Some(p)` 且 `p` 不是开机首帧缓存路径 → 视为用户当前壁纸：
+///   覆盖持久化值并返回 `Some(p)`
+/// - `current` 为 `Some(p)` 且 `p` 是首帧缓存路径 → 回退到已持久化的原壁纸，
+///   持久化值缺失时再回退 `p`（避免首帧写入后无值可用）
+/// - `current` 为 `None`（非经典桌面，如幻灯片 / 纯色 / Windows 聚焦）→ 返回 `None`，
+///   不读取持久化值：保持旧 `refresh_desktop` 语义，避免用陈旧的持久化路径覆盖
+///   这类桌面（否则托盘退出会把它换成一张无关的旧图片）
+///
+/// `is_boot_frame` 以闭包注入，便于单元测试在不触碰真实 `data_root()` 的前提下
+/// 模拟首帧路径判定。
+fn resolve_original_wallpaper_in(
+    data_dir: &Path,
+    current: Option<String>,
+    is_boot_frame: impl Fn(&str) -> bool,
+) -> Option<String> {
+    match current {
+        Some(path) if !is_boot_frame(&path) => {
+            persist_original_wallpaper_in(data_dir, &path);
+            Some(path)
+        }
+        Some(path) => load_persisted_original_wallpaper_in(data_dir).or(Some(path)),
+        None => None,
+    }
+}
 
 /// 嵌回（reattach）失败后的隐藏兜底（best-effort，单一实现）。
 ///
@@ -200,8 +309,17 @@ impl DesktopIntegrator {
     /// 初始化桌面集成器（快速，不阻塞）
     ///
     /// 仅保存原始壁纸，不查找 WorkerW。WorkerW 将在首次需要时懒加载。
+    ///
+    /// "原始壁纸"经 [`resolve_original_wallpaper_in`] 解析：若当前系统壁纸是上一次
+    /// 开机写入的视频首帧缓存，则改用此前持久化的真正原壁纸，避免托盘退出时把首帧
+    /// 当成用户原壁纸恢复。
     pub fn new() -> Self {
-        let original_wallpaper = worker_w::get_system_wallpaper();
+        let current = worker_w::get_system_wallpaper();
+        let original_wallpaper = resolve_original_wallpaper_in(
+            &crate::config::manager::data_root(),
+            current,
+            crate::config::is_boot_frame_path,
+        );
 
         tracing::info!(original = ?original_wallpaper, "已保存原始系统壁纸");
 
@@ -1597,5 +1715,215 @@ mod tests {
             after_guard.contains(&field) && after_guard.contains(&insert_method),
             "embed_wallpaper_inner 的 {field} {insert_method} 必须位于 if register 分支内"
         );
+    }
+
+    // ── 原始系统壁纸持久化（Task 2） ────────────────────────────────────
+    //
+    // 全部 helper 通过传入的临时目录与注入的首帧判定闭包运行，不触碰真实 data_root()。
+
+    /// 创建带唯一后缀的临时目录（测试结束由调用方清理）
+    fn original_wallpaper_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mirrorstar_original_wallpaper_{}_{}_{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 模拟 `is_boot_frame_path`：判断路径的父目录是否正好是 `boot_dir`
+    fn is_boot_frame_in(boot_dir: PathBuf) -> impl Fn(&str) -> bool {
+        move |path| Path::new(path).parent() == Some(boot_dir.as_path())
+    }
+
+    /// 首次启动：current 为非首帧路径 → 返回并持久化 current（覆盖旧值、无 tmp 残留）
+    #[test]
+    fn resolve_original_wallpaper_persists_on_first_launch() {
+        let dir = original_wallpaper_temp_dir("first");
+        let boot_dir = dir.join(crate::config::BOOT_FRAME_DIR_NAME);
+        let current = r"C:\Users\test\wallpapers\cat.jpg".to_string();
+
+        let resolved =
+            resolve_original_wallpaper_in(&dir, Some(current.clone()), is_boot_frame_in(boot_dir));
+        assert_eq!(resolved, Some(current.clone()), "应返回当前壁纸");
+        assert_eq!(
+            load_persisted_original_wallpaper_in(&dir),
+            Some(current),
+            "首次启动应把当前壁纸写入持久化文件"
+        );
+
+        // 目标已存在时再次持久化（Windows 需先删后 rename），应成功覆盖
+        let updated = r"C:\Users\test\wallpapers\dog.png".to_string();
+        persist_original_wallpaper_in(&dir, &updated);
+        assert_eq!(
+            load_persisted_original_wallpaper_in(&dir),
+            Some(updated),
+            "已存在目标时应成功覆盖"
+        );
+
+        // 不应残留临时文件
+        let has_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!has_tmp, "持久化目录内不应有临时文件残留");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第二次启动：current 是首帧路径 → 返回已持久化的原壁纸，而非首帧路径
+    #[test]
+    fn resolve_original_wallpaper_skips_boot_frame_on_next_launch() {
+        let dir = original_wallpaper_temp_dir("second");
+        let original = r"C:\Users\test\wallpapers\cat.jpg";
+        persist_original_wallpaper_in(&dir, original);
+
+        let boot_dir = dir.join(crate::config::BOOT_FRAME_DIR_NAME);
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        let boot_path = boot_dir.join("boot_abc.jpg").to_string_lossy().into_owned();
+
+        let resolved = resolve_original_wallpaper_in(
+            &dir,
+            Some(boot_path.clone()),
+            is_boot_frame_in(boot_dir),
+        );
+        assert_eq!(
+            resolved,
+            Some(original.to_string()),
+            "首帧路径不应被当作原壁纸，应回退到持久化值"
+        );
+        assert_eq!(
+            load_persisted_original_wallpaper_in(&dir),
+            Some(original.to_string()),
+            "首帧路径不应覆盖已持久化的原壁纸"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 持久化文件缺失 + current 是首帧路径 → 回退返回 current
+    #[test]
+    fn resolve_original_wallpaper_falls_back_to_current_when_not_persisted() {
+        let dir = original_wallpaper_temp_dir("missing");
+        let boot_dir = dir.join(crate::config::BOOT_FRAME_DIR_NAME);
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        let boot_path = boot_dir.join("boot_abc.jpg").to_string_lossy().into_owned();
+
+        let resolved = resolve_original_wallpaper_in(
+            &dir,
+            Some(boot_path.clone()),
+            is_boot_frame_in(boot_dir),
+        );
+        assert_eq!(resolved, Some(boot_path), "无持久化值时回退返回 current");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 持久化文件为空白 / 损坏（非 UTF-8）内容 → 回退 current
+    #[test]
+    fn resolve_original_wallpaper_falls_back_when_persisted_is_blank_or_corrupt() {
+        let dir = original_wallpaper_temp_dir("corrupt");
+        let boot_dir = dir.join(crate::config::BOOT_FRAME_DIR_NAME);
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        let boot_path = boot_dir.join("boot_abc.jpg").to_string_lossy().into_owned();
+        let target = original_wallpaper_file_in(&dir);
+
+        // 空白内容
+        std::fs::write(&target, b"  \r\n\t").unwrap();
+        assert_eq!(
+            load_persisted_original_wallpaper_in(&dir),
+            None,
+            "空白内容应视为无持久化值"
+        );
+        assert_eq!(
+            resolve_original_wallpaper_in(
+                &dir,
+                Some(boot_path.clone()),
+                is_boot_frame_in(boot_dir.clone())
+            ),
+            Some(boot_path.clone()),
+            "空白内容应回退 current"
+        );
+
+        // 损坏内容（非法 UTF-8）
+        std::fs::write(&target, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+        assert_eq!(
+            load_persisted_original_wallpaper_in(&dir),
+            None,
+            "非 UTF-8 内容应视为无持久化值"
+        );
+        assert_eq!(
+            resolve_original_wallpaper_in(
+                &dir,
+                Some(boot_path.clone()),
+                is_boot_frame_in(boot_dir)
+            ),
+            Some(boot_path),
+            "损坏内容应回退 current"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Task 8.5：`current` 为 `None`（幻灯片 / 纯色 / Windows 聚焦桌面）→ 返回 `None`
+    ///
+    /// 即使持久化文件存在也不读取：否则托盘退出会用一张陈旧的持久化图片覆盖
+    /// 这类非经典图片桌面。该行为与旧 `refresh_desktop` 语义保持一致。
+    #[test]
+    fn resolve_original_wallpaper_returns_none_when_current_is_none() {
+        let dir = original_wallpaper_temp_dir("none_current");
+        let persisted = r"C:\Users\test\wallpapers\cat.jpg";
+        persist_original_wallpaper_in(&dir, persisted);
+        assert_eq!(
+            load_persisted_original_wallpaper_in(&dir),
+            Some(persisted.to_string()),
+            "测试前置：持久化文件应存在"
+        );
+
+        let resolved = resolve_original_wallpaper_in(&dir, None, |_| false);
+        assert_eq!(resolved, None, "current=None 时不应复活持久化原壁纸");
+        assert_eq!(
+            load_persisted_original_wallpaper_in(&dir),
+            Some(persisted.to_string()),
+            "current=None 不应改写持久化值"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Task 8.7：持久化内容未变时不重复写盘
+    ///
+    /// 第二次以相同内容调用后，目标文件修改时间应保持不变（未重建临时文件并
+    /// rename），且目录内无 `.tmp.` 残留。
+    #[test]
+    fn persist_original_wallpaper_skips_unchanged_content() {
+        let dir = original_wallpaper_temp_dir("skip_unchanged");
+        let path = r"C:\Users\test\wallpapers\cat.jpg";
+        persist_original_wallpaper_in(&dir, path);
+        let target = original_wallpaper_file_in(&dir);
+        let before = std::fs::metadata(&target).and_then(|m| m.modified()).ok();
+
+        // 再次以相同内容持久化：应直接返回，不产生临时文件
+        persist_original_wallpaper_in(&dir, path);
+        assert_eq!(
+            load_persisted_original_wallpaper_in(&dir),
+            Some(path.to_string()),
+            "未变内容应保持不变"
+        );
+        let has_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!has_tmp, "内容未变时不应产生临时文件");
+        let after = std::fs::metadata(&target).and_then(|m| m.modified()).ok();
+        assert_eq!(before, after, "内容未变时不应重写目标文件");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

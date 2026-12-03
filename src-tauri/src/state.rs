@@ -1,7 +1,11 @@
 use crate::scheduler::SchedulerHandle;
+use mirrorstar_core::config::{boot_frame_cache_path, generate_boot_frame, WallpaperEntry};
+use mirrorstar_core::desktop::native_wallpaper;
 use mirrorstar_core::{
-    ConfigManager, DesktopIntegrator, PauseReason, WallpaperEngine, ATOMIC_SWAP_IN_PROGRESS,
+    ConfigManager, DesktopIntegrator, PauseReason, ScalingMode, WallpaperEngine,
+    ATOMIC_SWAP_IN_PROGRESS,
 };
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::AppHandle;
@@ -384,6 +388,188 @@ pub(crate) static WORKERW_INIT_THREAD: Mutex<Option<std::thread::JoinHandle<()>>
 ///   会清理 0 字节损坏文件
 pub(crate) static THUMBNAIL_TASK: Mutex<Vec<tokio::task::JoinHandle<()>>> = Mutex::new(Vec::new());
 
+// ── 视频首帧跟踪（视频壁纸首帧 → 系统静态壁纸）────────────────────────────────
+//
+// 运行时记录"主屏当前正在播放的视频壁纸"及其首帧缓存路径，供 Explorer 重启 /
+// 桌面层自愈后把首帧重新写为系统静态壁纸（Task 5/6 接入）。跟踪只在主屏（或全局
+// 编排的覆盖屏）上生效；切换到非视频壁纸时清空。
+//
+// 注意：本组函数**不得**获取 engine 锁（调用点可能正处于 engine 锁作用域内），
+// 仅使用独立的 `LATEST_VIDEO_FRAME` 同步互斥量，避免死锁。
+
+/// 主屏当前视频壁纸的首帧跟踪快照。
+#[derive(Debug, Clone)]
+pub(crate) struct LatestVideoFrame {
+    /// 首帧对应的显示器 id（主屏 / 全局编排的默认屏）
+    pub display_id: String,
+    /// 当前视频壁纸条目 id
+    pub wallpaper_id: String,
+    /// 首帧缓存文件路径（可能尚未生成，写入前需校验存在性）
+    pub frame_path: PathBuf,
+    /// 该屏的缩放模式
+    pub scaling_mode: ScalingMode,
+}
+
+/// 运行时视频首帧跟踪（`None` 表示主屏当前不是视频壁纸）
+static LATEST_VIDEO_FRAME: Mutex<Option<LatestVideoFrame>> = Mutex::new(None);
+
+/// 设置 / 覆盖当前主屏视频首帧跟踪。
+pub(crate) fn set_latest_video_frame(target: LatestVideoFrame) {
+    let mut slot = LATEST_VIDEO_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(target);
+}
+
+/// 清空主屏视频首帧跟踪（主屏切到非视频壁纸时调用）。
+pub(crate) fn clear_latest_video_frame() {
+    let mut slot = LATEST_VIDEO_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
+}
+
+/// 若当前首帧跟踪指向 `wallpaper_id`，则清除并返回 `true`；否则返回 `false`。
+///
+/// 删除壁纸条目时调用：避免桌面停留在已删除壁纸的首帧（跟踪清除后，后续安全时机
+/// 不会再写入该已失效首帧）。
+pub(crate) fn clear_latest_video_frame_if(wallpaper_id: &str) -> bool {
+    let mut slot = LATEST_VIDEO_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_ref() {
+        Some(cur) if cur.wallpaper_id == wallpaper_id => {
+            *slot = None;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 读取当前主屏视频首帧跟踪快照。
+pub(crate) fn latest_video_frame() -> Option<LatestVideoFrame> {
+    LATEST_VIDEO_FRAME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 跟踪是否仍指向同一壁纸 / 显示器（纯函数，供首帧异步生成回调与单测）。
+///
+/// 首帧生成是异步的，期间用户可能已切换到别的壁纸 / 显示器；只有跟踪仍指向
+/// 发起生成时的 `(wallpaper_id, display_id)` 才允许把 `frame_path` 更新为生成结果。
+pub(crate) fn should_update_tracked_frame(
+    cur: &LatestVideoFrame,
+    wallpaper_id: &str,
+    display_id: &str,
+) -> bool {
+    cur.wallpaper_id == wallpaper_id && cur.display_id == display_id
+}
+
+/// 把跟踪中的视频首帧写为系统静态壁纸（Explorer 重启 / 桌面层自愈后调用）。
+///
+/// 不获取 engine 锁：仅读取跟踪快照 + 校验文件存在性后调用
+/// [`native_wallpaper::set_native_wallpaper`]（monitor_id = None，作用于整个桌面）。
+///
+/// # 返回值
+///
+/// `true` 表示写入成功；`false` 表示无跟踪记录 / 首帧文件尚未生成 / 写入失败
+/// （均已记录日志，调用方无需再处理错误）。
+pub(crate) fn write_latest_boot_frame_to_desktop() -> bool {
+    let Some(frame) = latest_video_frame() else {
+        tracing::debug!("无视频首帧跟踪记录，跳过系统静态壁纸写入");
+        return false;
+    };
+    if !frame.frame_path.exists() {
+        tracing::warn!(
+            wallpaper_id = %frame.wallpaper_id,
+            display_id = %frame.display_id,
+            frame_path = %frame.frame_path.display(),
+            "视频首帧缓存文件不存在，跳过系统静态壁纸写入"
+        );
+        return false;
+    }
+    let frame_str = frame.frame_path.to_string_lossy().to_string();
+    match native_wallpaper::set_native_wallpaper(&frame_str, frame.scaling_mode, None) {
+        Ok(()) => {
+            tracing::info!(
+                wallpaper_id = %frame.wallpaper_id,
+                display_id = %frame.display_id,
+                frame_path = %frame.frame_path.display(),
+                "已把视频首帧写为系统静态壁纸"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                wallpaper_id = %frame.wallpaper_id,
+                display_id = %frame.display_id,
+                error = %e,
+                "视频首帧写入系统静态壁纸失败"
+            );
+            false
+        }
+    }
+}
+
+/// 记录主屏已切换到视频壁纸，并异步生成 / 更新首帧缓存。
+///
+/// 步骤：
+/// 1. 用 [`boot_frame_cache_path`] 计算缓存路径，`None`（空路径 / 非法路径）直接返回；
+/// 2. **立即**以上述路径建立跟踪（即使文件尚未生成，写入前存在性校验会兜底）；
+/// 3. 通过 `spawn_blocking` 调 [`generate_boot_frame`] 抽帧；成功后仅当跟踪仍指向
+///    同一 `(wallpaper_id, display_id)` 时把 `frame_path` 更新为生成结果。
+///
+/// 不获取 engine 锁；失败仅记录日志（同源并发去重的"正在生成中"错误可忽略）。
+pub(crate) fn note_video_wallpaper_active(
+    entry: &WallpaperEntry,
+    display_id: &str,
+    scaling_mode: ScalingMode,
+) {
+    let Some(frame_path) = boot_frame_cache_path(&entry.file_path) else {
+        tracing::debug!(
+            wallpaper_id = %entry.id,
+            file_path = %entry.file_path,
+            "视频壁纸路径无法解析首帧缓存路径，跳过首帧跟踪"
+        );
+        return;
+    };
+
+    // 立即建立跟踪（文件可能尚未生成）：Explorer 恢复路径写入前会校验存在性。
+    set_latest_video_frame(LatestVideoFrame {
+        display_id: display_id.to_string(),
+        wallpaper_id: entry.id.clone(),
+        frame_path: frame_path.clone(),
+        scaling_mode,
+    });
+
+    let file_path = entry.file_path.clone();
+    let wallpaper_id = entry.id.clone();
+    let tracked_display = display_id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        match generate_boot_frame(&file_path) {
+            Ok(generated) => {
+                let generated = PathBuf::from(generated);
+                let mut slot = LATEST_VIDEO_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cur) = slot.as_mut() {
+                    if should_update_tracked_frame(cur, &wallpaper_id, &tracked_display) {
+                        cur.frame_path = generated;
+                        tracing::debug!(
+                            wallpaper_id = %wallpaper_id,
+                            display_id = %tracked_display,
+                            "视频首帧生成完成，已更新跟踪缓存路径"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                // 同源并发生成时 `generate_boot_frame` 返回"正在生成中"类错误，属预期，
+                // 另一个任务会写入缓存；此处仅 warn 不重试。
+                tracing::warn!(
+                    wallpaper_id = %wallpaper_id,
+                    file_path = %file_path,
+                    error = %e,
+                    "视频首帧生成失败（不影响壁纸播放，首帧跟踪保持原路径）"
+                );
+            }
+        }
+    });
+}
+
 /// ST-010: shutdown 流程的超时阈值集中化管理。
 /// - `SHUTDOWN_THUMBNAIL_TIMEOUT`: 等待缩略图生成任务完成的累计超时（5s），
 ///   超时后未完成的任务在后台继续执行至完成（spawn_blocking 任务即使 handle drop 也继续）
@@ -396,6 +582,116 @@ const SHUTDOWN_ENGINE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// 任何退出路径（托盘退出、窗口关闭→ExitRequested、系统关机）均通过
 /// `RunEvent::ExitRequested` 调用清理，守卫防止重复触发。
 pub(crate) static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+// ── 会话结束（关机 / 注销）写入视频首帧 ────────────────────────────────────────
+//
+// `WM_QUERYENDSESSION` 到达后系统仅给应用极短时间，且 shutdown 清理路径会恢复原壁纸
+// （`engine.shutdown()` → `restore_original_wallpaper`）。为在关机瞬间仍保留视频首帧
+// 画面，置位会话结束标志，并以独立线程 + 2s 有界等待把首帧写回系统静态壁纸；
+// 全流程不获取 engine 锁。
+
+/// 会话结束（关机 / 注销）标志：`WM_QUERYENDSESSION` 到达时置位。
+pub(crate) static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
+
+/// 会话结束写入的等待上界：绝不超过约 2s，避免阻塞系统关机 / 注销。
+const SESSION_END_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 标记登录会话即将结束（关机 / 注销）。
+pub(crate) fn mark_session_ending() {
+    SESSION_ENDING.store(true, Ordering::SeqCst);
+}
+
+/// 清除会话结束标志（关机 / 注销被取消时调用）。
+///
+/// `WM_ENDSESSION` 的 `wParam == FALSE` 表示关机/注销流程被取消：必须清除标志，
+/// 否则用户随后从托盘主动退出时，`perform_shutdown_blocking` 末尾仍会重写首帧，
+/// 覆盖“托盘退出应恢复原壁纸”的语义。
+pub(crate) fn clear_session_ending() {
+    SESSION_ENDING.store(false, Ordering::SeqCst);
+}
+
+/// 当前是否处于会话结束流程。
+pub(crate) fn is_session_ending() -> bool {
+    SESSION_ENDING.load(Ordering::SeqCst)
+}
+
+/// 有界等待 channel 结果（纯函数，便于单测）。
+///
+/// 返回 `Some(value)` 表示在超时内收到结果；`None` 表示超时（或发送端已断开）。
+fn recv_timeout_result<T>(
+    rx: &std::sync::mpsc::Receiver<T>,
+    timeout: std::time::Duration,
+) -> Option<T> {
+    rx.recv_timeout(timeout).ok()
+}
+
+/// 会话结束路径：把跟踪中的视频首帧通过注册表持久化为系统静态壁纸（有界等待，
+/// 不获取 engine 锁）。
+///
+/// 由 `WM_QUERYENDSESSION` 与 `perform_shutdown_blocking` 末尾调用。采用注册表持久化
+/// （`persist_native_wallpaper`，不调用 `SystemParametersInfoW`、不广播
+/// `WM_SETTINGCHANGE`），避免在关机消息泵中自阻塞与 WorkerW 重建。写入在独立线程
+/// `mirrorstar-session-end-wallpaper` 中执行，主线程最多等待
+/// [`SESSION_END_WRITE_TIMEOUT`]（约 2s），超时即返回 `false` 继续退出流程。
+pub(crate) fn write_boot_frame_on_session_end() -> bool {
+    let Some(frame) = latest_video_frame() else {
+        tracing::debug!("会话结束：无视频首帧跟踪记录，跳过系统静态壁纸写入");
+        return false;
+    };
+    if !frame.frame_path.exists() {
+        tracing::info!(
+            wallpaper_id = %frame.wallpaper_id,
+            frame_path = %frame.frame_path.display(),
+            "会话结束：视频首帧缓存文件不存在，跳过系统静态壁纸写入"
+        );
+        return false;
+    }
+
+    let path = frame.frame_path.to_string_lossy().to_string();
+    let scaling = frame.scaling_mode;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    // 线程内独立执行注册表写入；结果经 mpsc 回传，主线程有界等待。
+    match std::thread::Builder::new()
+        .name("mirrorstar-session-end-wallpaper".to_string())
+        .spawn(move || {
+            let result = native_wallpaper::persist_native_wallpaper(&path, scaling)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        }) {
+        Ok(_handle) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "会话结束：启动系统静态壁纸注册表写入线程失败");
+            return false;
+        }
+    }
+
+    let started = std::time::Instant::now();
+    match recv_timeout_result(&rx, SESSION_END_WRITE_TIMEOUT) {
+        Some(Ok(())) => {
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "会话结束：已持久化首帧到系统壁纸注册表"
+            );
+            true
+        }
+        Some(Err(e)) => {
+            tracing::warn!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %e,
+                "会话结束：首帧持久化到系统壁纸注册表失败"
+            );
+            false
+        }
+        None => {
+            tracing::warn!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                timeout_ms = SESSION_END_WRITE_TIMEOUT.as_millis() as u64,
+                "会话结束：等待系统壁纸注册表写入超时（继续退出）"
+            );
+            false
+        }
+    }
+}
 
 // ── Shared Helpers ──────────────────────────────────────────────────────────
 
@@ -621,8 +917,8 @@ where
         tracing::warn!(reason = ?reason, "原子交换进行中，跳过 terminate_all_fast_blocking（后续事件会重试）");
         return None;
     }
-    let engine = SHARED_ENGINE.get()?;
-    let mut engine = engine.blocking_lock();
+    let engine_arc = SHARED_ENGINE.get()?;
+    let mut engine = engine_arc.blocking_lock();
     // 最终并发校验：等待锁期间若会话被取消，放弃处置（否则会在退出瞬间误杀 mpv）
     if !still_valid() {
         tracing::info!(
@@ -631,7 +927,60 @@ where
         );
         return None;
     }
-    Some(engine.terminate_all_fast(reason).unwrap_or_default())
+    // 锁作用域内只做状态读取与终止；写入系统静态壁纸必须等锁释放后执行，
+    // 避免 `set_native_wallpaper`（内部可能访问 COM / 桌面）持有 engine 锁阻塞其他命令。
+    let (failed, no_live) = {
+        let failed = engine.terminate_all_fast(reason).unwrap_or_default();
+        let no_live = !engine.has_live_wallpaper_window();
+        (failed, no_live)
+    };
+    drop(engine);
+
+    // 写入前二次校验：释放锁后全屏恢复 / 手动切换可能已并发启动并重建壁纸窗口。
+    // `try_lock` 取不到锁（有并发操作进行中）或已有存活窗口时跳过写入，避免
+    // `set_native_wallpaper` 触发桌面重建打掉刚恢复的窗口。
+    let can_write = no_live
+        && engine_arc
+            .try_lock()
+            .map(|eng| !eng.has_live_wallpaper_window())
+            .unwrap_or(false);
+
+    if can_write {
+        // 桌面已无任何动态窗口（视频宿主窗已被 terminate 销毁）：把主屏视频首帧
+        // 写为系统静态壁纸，避免退出全屏 / 关闭游戏后桌面闪回旧壁纸。
+        match latest_video_frame() {
+            Some(frame) => {
+                if failed.contains(&frame.display_id) {
+                    tracing::info!(
+                        reason = ?reason,
+                        display_id = %frame.display_id,
+                        "主屏视频壁纸终止失败，跳过写入视频首帧系统静态壁纸"
+                    );
+                } else if !frame.frame_path.exists() {
+                    tracing::info!(
+                        reason = ?reason,
+                        display_id = %frame.display_id,
+                        frame_path = %frame.frame_path.display(),
+                        "视频首帧缓存不存在，跳过写入系统静态壁纸"
+                    );
+                } else {
+                    write_latest_boot_frame_to_desktop();
+                }
+            }
+            None => {
+                tracing::info!(
+                    reason = ?reason,
+                    "无视频首帧跟踪记录，跳过写入系统静态壁纸"
+                );
+            }
+        }
+    } else if no_live {
+        tracing::info!(
+            reason = ?reason,
+            "并发恢复/切换进行中，跳过首帧写入（避免打掉刚恢复的壁纸窗口）"
+        );
+    }
+    Some(failed)
 }
 
 /// 阻塞式全屏暂停入口（供全屏会话确认线程使用）
@@ -962,6 +1311,14 @@ pub(crate) fn perform_shutdown_blocking(
     if let Err(e) = config_manager.flush() {
         tracing::warn!(error = %e, "配置二次刷写失败（ST-006 兜底）");
     }
+    // 会话结束（关机 / 注销）兜底：若本次清理由 ExitRequested 意外触发并恢复了原壁纸，
+    // 重新把跟踪的视频首帧持久化到系统壁纸注册表，避免关机瞬间桌面闪回旧壁纸。
+    // engine.shutdown 与 config flush 已完成；写入内部有 2s 有界等待且不获取 engine 锁。
+    // 使用后清除会话结束标志：避免之后托盘退出时再次重写首帧（托盘退出应恢复原壁纸）。
+    if is_session_ending() {
+        let _ = write_boot_frame_on_session_end();
+        clear_session_ending();
+    }
     // T16：主线程 COM 清理由 `run()` 中的 `ComGuard` Drop 统一处理（晚于本函数返回），
     // 确保 app_state（含 VolumeControl 的 COM 接口）先 Drop 释放后再 CoUninitialize。
     // 原在此处手动调 CoUninitialize 会导致 VolumeControl Drop 时 COM 已反初始化。
@@ -1169,6 +1526,37 @@ mod tests {
         );
     }
 
+    // ── 会话结束有界等待（recv_timeout_result）────────────────────────────────
+
+    #[test]
+    fn recv_timeout_result_returns_available_value() {
+        // 发送端已就绪：应在超时前立即取到结果
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        tx.send(true).unwrap();
+        assert_eq!(
+            recv_timeout_result(&rx, std::time::Duration::from_millis(50)),
+            Some(true),
+            "已有结果时应立即返回 Some"
+        );
+    }
+
+    #[test]
+    fn recv_timeout_result_returns_none_on_timeout() {
+        // 无发送内容：短超时后返回 None（绝不超过约 50ms）
+        let (_tx, rx) = std::sync::mpsc::channel::<bool>();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            recv_timeout_result(&rx, std::time::Duration::from_millis(50)),
+            None,
+            "超时未收到结果时应返回 None"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "有界等待不应显著超过指定超时，实际: {:?}",
+            start.elapsed()
+        );
+    }
+
     // ── 测试辅助函数 ──────────────────────────────────────────────────────────
 
     /// 创建测试用 WallpaperEngine（Arc<tokio::sync::Mutex<WallpaperEngine>>）
@@ -1362,5 +1750,78 @@ mod tests {
             handle.lock().unwrap().is_none(),
             "join 后 JoinHandle 槽应为 None"
         );
+    }
+
+    // ── 视频首帧跟踪（should_update_tracked_frame）────────────────────────
+
+    fn tracked_frame(wallpaper_id: &str, display_id: &str) -> LatestVideoFrame {
+        LatestVideoFrame {
+            display_id: display_id.to_string(),
+            wallpaper_id: wallpaper_id.to_string(),
+            frame_path: PathBuf::from("C:/data/boot_frames/boot_x.jpg"),
+            scaling_mode: ScalingMode::Fill,
+        }
+    }
+
+    /// 串行化读写全局 `LATEST_VIDEO_FRAME` 的跟踪测试（cargo test 默认并行执行）。
+    static LATEST_VIDEO_FRAME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 只有壁纸与显示器均一致时才允许异步生成结果回写跟踪。
+    #[test]
+    fn should_update_tracked_frame_requires_same_wallpaper_and_display() {
+        let cur = tracked_frame("w1", "d1");
+        assert!(should_update_tracked_frame(&cur, "w1", "d1"));
+        assert!(
+            !should_update_tracked_frame(&cur, "w2", "d1"),
+            "壁纸已切换时不应回写旧首帧路径"
+        );
+        assert!(
+            !should_update_tracked_frame(&cur, "w1", "d2"),
+            "显示器变化时不应回写旧首帧路径"
+        );
+    }
+
+    /// 无跟踪记录时读取返回 None，设置 / 清空往返一致（不依赖 engine / 桌面环境）。
+    #[test]
+    fn latest_video_frame_set_and_clear_roundtrip() {
+        let _lock = LATEST_VIDEO_FRAME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_latest_video_frame();
+        assert!(latest_video_frame().is_none());
+
+        let frame = tracked_frame("w1", "d1");
+        set_latest_video_frame(frame.clone());
+        let got = latest_video_frame().expect("设置后应能读回跟踪");
+        assert_eq!(got.wallpaper_id, frame.wallpaper_id);
+        assert_eq!(got.display_id, frame.display_id);
+        assert_eq!(got.frame_path, frame.frame_path);
+
+        clear_latest_video_frame();
+        assert!(latest_video_frame().is_none());
+    }
+
+    /// `clear_latest_video_frame_if` 仅清除与之匹配的壁纸跟踪，不命中时保持不变。
+    #[test]
+    fn clear_latest_video_frame_if_only_clears_matching_wallpaper() {
+        let _lock = LATEST_VIDEO_FRAME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_latest_video_frame();
+        set_latest_video_frame(tracked_frame("w1", "d1"));
+
+        // 不命中：保留原跟踪
+        assert!(!clear_latest_video_frame_if("w2"));
+        let kept = latest_video_frame().expect("非目标壁纸不应清除跟踪");
+        assert_eq!(kept.wallpaper_id, "w1");
+
+        // 命中：清除跟踪
+        assert!(clear_latest_video_frame_if("w1"));
+        assert!(latest_video_frame().is_none());
+
+        // 无跟踪记录时不命中
+        assert!(!clear_latest_video_frame_if("w1"));
+
+        clear_latest_video_frame();
     }
 }
