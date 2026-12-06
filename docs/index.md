@@ -1,4 +1,4 @@
-# MirrorStar Wallpaper（镜星壁纸）项目文档
+# 项目文档
 
 基于 Rust + Tauri v2 的轻量高性能 Windows 动态壁纸软件。
 

@@ -1,4 +1,4 @@
-# MirrorStar Wallpaper（镜星壁纸）需求文档 — 功能性需求 / Functional Requirements
+# 功能性需求
 
 [← 返回文档索引](../index.md) > [需求文档](./01-项目概述-Overview.md) > 功能性需求
 

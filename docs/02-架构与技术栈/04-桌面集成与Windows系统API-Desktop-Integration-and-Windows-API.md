@@ -1,6 +1,6 @@
-[← 返回文档索引](../index.md) > 架构与技术栈 > 桌面集成与 Windows 系统 API
+# 桌面集成与 Windows 系统 API
 
-# MirrorStar Wallpaper（镜星壁纸）— 桌面集成与 Windows 系统 API
+[← 返回文档索引](../index.md) > 架构与技术栈 > 桌面集成与 Windows 系统 API
 
 | 项目   | 内容                        |
 | ---- | ------------------------- |
