@@ -34,7 +34,7 @@ mirrorstar-wallpaper/
 ├── Cargo.lock                   # 依赖锁定
 ├── LICENSE                      # 开源许可证
 ├── README.md                    # 仓库说明
-├── rust-toolchain.toml          # 固定 Rust 工具链（stable / MSRV 1.80）
+├── rust-toolchain.toml          # 固定 Rust 工具链（stable / MSRV 1.92）
 └── rustfmt.toml                 # rustfmt 配置
 ```
 
@@ -53,7 +53,7 @@ members = [
     "crates/mirrorstar-wp-proc",
     "crates/mirrorstar-ui",
 ]
-# [workspace.package] version = "0.1.8", edition = "2021", rust-version = "1.80"
+# [workspace.package] version = "0.1.8", edition = "2021", rust-version = "1.92"
 # 依赖在 [workspace.dependencies] 统一声明，子 crate 以 workspace = true 引用
 ```
 

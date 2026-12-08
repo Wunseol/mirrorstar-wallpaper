@@ -116,7 +116,7 @@
 ## 5. 版本与变更控制
 
 - 依赖由 `Cargo.lock` 锁定，保证可复现构建。
-- Rust 工具链由 `rust-toolchain.toml` 固定（stable / MSRV 1.80）。
+- Rust 工具链由 `rust-toolchain.toml` 固定（stable / MSRV 1.92）。
 
 ## 6. 验收标准
 

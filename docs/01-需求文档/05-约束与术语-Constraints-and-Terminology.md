@@ -15,7 +15,7 @@
 | CON-003 | WebView2 依赖 | 网页壁纸与网页预览的网页渲染依赖 Microsoft Edge WebView2 Runtime（Windows 11 通常内置；Windows 10 视版本/设备可能需用户自行安装）。**程序不提供内置安装引导 / Bootstrapper**；缺失时网页壁纸与网页预览不可用，其余壁纸类型不受影响 |
 | CON-004 | mpv 依赖 | 视频壁纸功能依赖外部 `mpv.exe` 可执行文件。`VideoRenderer::find_mpv()` 复用 `SubprocessRendererBase::find_bundled_executable(Some("mpv"), "mpv.exe", "mpv")`，查找优先级为：① 应用 exe 同目录下的 `mpv\mpv.exe`（捆绑分发路径）；② 从 exe 目录起向上回溯最多 8 层祖先目录的 `<祖先>\mpv\mpv.exe`（覆盖开发模式 `target\debug\` → 仓库根 `mpv\`）；③ 以上均未命中则回退为 `mpv.exe`，交由操作系统在 `PATH` 中查找。即**应用目录 > 仓库根回溯 > PATH** |
 | CON-005 | 桌面窗口管理器 | 依赖 Windows Desktop Window Manager (DWM)，不支持禁用 DWM 的环境 |
-| CON-006 | Rust 工具链 | 开发使用 Rust stable 工具链；workspace `Cargo.toml` 声明 `edition = "2021"`、`rust-version = "1.80"`（MSRV）。`rust-toolchain.toml` 固定 `channel = "stable"` 并声明 `rustfmt`/`clippy` 组件（**不固定具体版本号**，低于 MSRV 时 cargo 会给出明确错误） |
+| CON-006 | Rust 工具链 | 开发使用 Rust stable 工具链；workspace `Cargo.toml` 声明 `edition = "2021"`、`rust-version = "1.92"`（MSRV）。`rust-toolchain.toml` 固定 `channel = "stable"` 并声明 `rustfmt`/`clippy` 组件（**不固定具体版本号**，低于 MSRV 时 cargo 会给出明确错误） |
 | CON-007 | 无跨平台计划 | 面向 Windows，不考虑 macOS/Linux 移植 |
 | CON-008 | 网页来源限制 | 添加入口仅接受本地 `.html` / `.htm` 文件；远程 http/https 加载由 `ALLOWED_REMOTE_DOMAINS` 白名单控制，**默认为空 = 全部拒绝**，仅 `localhost` / `127.0.0.1` 放行；源字符串以 `javascript:` / `data:` / `vbscript:` / `file:` 开头一律拒绝，本地文件路径由程序转换为 `file://` 后交给 WebView2 |
 | CON-009 | 数据根与托管复制 | 数据根解析顺序为 `MIRRORSTAR_DATA_ROOT` → exe 所在目录 → `%APPDATA%\mirrorstar`；外部壁纸文件复制进 `wallpapers/{id}/{filename}`，壁纸库自包含；安装版删除安装目录即完成全量清理 |

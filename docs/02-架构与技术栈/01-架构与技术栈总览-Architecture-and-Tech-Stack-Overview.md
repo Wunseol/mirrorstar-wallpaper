@@ -189,9 +189,9 @@ graph TD
 
 | 类别 | 技术 | 版本 | 用途 | 许可证 |
 |------|------|------|------|--------|
-| 核心语言 | Rust | 1.80（`rust-version`） | 应用主体开发（workspace edition 2021） | MIT / Apache-2.0 |
+| 核心语言 | Rust | 1.92（`rust-version`） | 应用主体开发（workspace edition 2021） | MIT / Apache-2.0 |
 | 应用壳 | Tauri | v2.11（启用 `tray-icon` feature） | 桌面应用壳（托盘 / 壁纸引擎 / 轮换调度 / 命令桥 / UI 子进程管理，Rust） | MIT / Apache-2.0 |
-| 主窗口 UI | Slint（原生 UI 子进程 `mirrorstar-ui.exe`） | 1.18（`default-features=false` + `renderer-software`） | 主窗口界面渲染（Rust 原生声明式 UI，无 Web 运行时，软件渲染） | GPL-3.0 / 商业（双许可） |
+| 主窗口 UI | Slint（原生 UI 子进程 `mirrorstar-ui.exe`） | 1.18（`default-features=false` + `renderer-software`） | 主窗口界面渲染（Rust 原生声明式 UI，无 Web 运行时，软件渲染） | GPL-3.0-only / Slint 免版税许可 / 商业许可（三选一） |
 | 原生窗口句柄 | raw-window-handle | 0.6 | `mirrorstar-ui` 直接依赖：从 Slint 窗口取原生 HWND 挂载原生文件拖放（`DragAcceptFiles` / `WM_DROPFILES`） | MIT / Apache-2.0 |
 | Windows API | windows-rs | 0.58 | Windows 系统 API 绑定 | MIT / Apache-2.0 |
 | 视频播放 | mpv.exe（外部子进程） | 外部进程（无 Rust crate） | 通过 mpv.exe 播放视频，捆绑于 `<exe_dir>/mpv/` 或 PATH | GPL-2.0 (mpv) |
@@ -220,7 +220,7 @@ graph TD
 
 ## 4. 核心语言与运行时
 
-### 选择：Rust 1.80+
+### 选择：Rust 1.92+
 
 **选择理由：**
 
@@ -363,7 +363,7 @@ MirrorStar 的技术选型围绕「零运行时依赖、事件驱动、轻量渲
 
 | 维度 | 实现 |
 |------|------|
-| **语言** | Rust (stable, 1.80) |
+| **语言** | Rust (stable, 1.92) |
 | **UI 框架** | Tauri 壳 + Slint 原生 UI 子进程 |
 | **视频播放** | mpv.exe 子进程 |
 | **GIF 播放** | image crate + GDI 双缓冲 |

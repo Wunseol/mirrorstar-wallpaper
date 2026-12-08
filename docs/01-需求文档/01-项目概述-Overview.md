@@ -84,7 +84,7 @@ MirrorStar Wallpaper（镜星壁纸）是一款基于 Rust 开发的轻量级、
 - **当前版本**：0.1.8（开发中）
 - **目标平台**：Windows 10 (1809+) / Windows 11，x86_64
 - **项目状态**：已实现（代码审计 + 2026-11-24 dev 实测）；持续优化中，API 与功能可能调整
-- **工程元数据**：edition 2021，rust-version 1.80，license GPL-2.0-or-later
+- **工程元数据**：edition 2021，rust-version 1.92，license GPL-2.0-or-later
 - **Rust workspace**：四个成员
   - `src-tauri`：应用主进程/壳（托盘、对话框、开机自启、后端命令）
   - `crates/mirrorstar-core`：核心库（12 个 `pub mod`：audio / config / desktop / ipc / layout / log_retention / perf / process / pure_mode / scheduler / ui_proto / wallpaper）

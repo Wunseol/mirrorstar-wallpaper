@@ -19,7 +19,7 @@
 
 | 工具 | 版本要求 | 用途 | 安装方式 |
 |------|----------|------|----------|
-| **Rust** | stable（`rust-version` 1.80，`rust-toolchain.toml` 锁定 stable 通道） | 核心开发语言（workspace 4 成员） | https://rustup.rs 或 `winget install Rustlang.Rustup` |
+| **Rust** | stable（`rust-version` 1.92，`rust-toolchain.toml` 锁定 stable 通道） | 核心开发语言（workspace 4 成员） | https://rustup.rs 或 `winget install Rustlang.Rustup` |
 | **Visual Studio Build Tools** | 2022 | MSVC 编译工具链（`cargo build` 需要 `link.exe`） | 安装 "Desktop development with C++" 工作负载 |
 | **Windows SDK** | 10.0.19041+ | Windows API（windows-rs） | 随 VS Build Tools 安装 |
 | **Tauri CLI** | 2.11 | `cargo tauri dev/build` | `cargo install tauri-cli --version "^2.11" --locked` |
@@ -29,7 +29,7 @@
 
 ### Rust 工具链
 
-仓库根 `rust-toolchain.toml` 锁定 stable 通道并声明 `components = ["rustfmt", "clippy"]`，`rustup` 会自动读取并安装，无需手动 `rustup default`。MSRV 由根 `Cargo.toml` 的 `rust-version = "1.80"` 声明。
+仓库根 `rust-toolchain.toml` 锁定 stable 通道并声明 `components = ["rustfmt", "clippy"]`，`rustup` 会自动读取并安装，无需手动 `rustup default`。MSRV 由根 `Cargo.toml` 的 `rust-version = "1.92"` 声明。
 
 ## 2. UI 依赖
 
@@ -131,8 +131,8 @@ cargo tauri build          # 生成 NSIS 安装包（含资源）
 
 | 工具 | 版本 | 配置位置 |
 |------|------|----------|
-| Rust (MSRV) | 1.80 | 根 `Cargo.toml` `rust-version = "1.80"` |
-| Rust (本地) | stable | `rust-toolchain.toml` `channel = "stable"`（`components: clippy, rustfmt`），兼容 MSRV 1.80 |
+| Rust (MSRV) | 1.92 | 根 `Cargo.toml` `rust-version = "1.92"` |
+| Rust (本地) | stable | `rust-toolchain.toml` `channel = "stable"`（`components: clippy, rustfmt`），兼容 MSRV 1.92 |
 | Tauri | 2.11 | 根 `Cargo.toml` `tauri = { version = "2.11", features = ["tray-icon"] }`；`tauri.conf.json` `$schema` 锁定 `tauri-v2.11.2` |
 | Tauri CLI | ^2.11 | 本地执行 `cargo install tauri-cli --version "^2.11" --locked` |
 | Slint | 1.18 | `crates/mirrorstar-ui/Cargo.toml`（`default-features = false` + `renderer-software`） |

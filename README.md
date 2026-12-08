@@ -4,25 +4,25 @@
 
 <h1 align="center">MirrorStar Wallpaper（镜星壁纸）</h1>
 
-<p align="center"><em>基于 Rust + Tauri v2 的 Windows 动态壁纸软件。</em></p>
+<p align="center"><em>基于 Rust、Tauri v2 与 Slint 的 Windows 动态壁纸软件。</em></p>
 
-MirrorStar Wallpaper 基于 Rust + Tauri v2 打造，支持视频、GIF、静态图片与网页（本地 HTML/HTM）四类壁纸：静态图片优先走系统原生壁纸 API（JPG/JPEG/PNG/BMP/TIF/TIFF/DIB；WebP/ICO 回退 WorkerW），视频 / GIF / 网页壁纸则通过 WorkerW 原生嵌入渲染到桌面图标层下方，在保持桌面正常交互的同时提供动态壁纸。
+MirrorStar Wallpaper 基于 Rust 开发，以 Tauri v2 作为应用外壳、Slint 构建原生主窗口，支持视频、GIF、静态图片与网页（本地 HTML/HTM）四类壁纸：静态图片优先走系统原生壁纸 API（JPG/JPEG/PNG/BMP/TIF/TIFF/DIB；WebP/ICO 回退 WorkerW），视频 / GIF / 网页壁纸则通过桌面层原生嵌入（Win10 WorkerW / Win11 raised desktop）渲染到桌面图标层下方（视频由 mpv 播放、网页由 WebView2 渲染），在保持桌面正常交互的同时提供动态壁纸。
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPLv2%2B-orange.svg" alt="License: GPL-2.0-or-later" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows-blue" alt="Platform: Windows" />
-  <img src="https://img.shields.io/badge/Rust-1.80-blue" alt="Rust" />
+  <img src="https://img.shields.io/badge/Rust-1.92-blue" alt="Rust" />
   <img src="https://img.shields.io/badge/Tauri-v2-blue" alt="Tauri" />
 </p>
 
 ## 简介
 
-镜星壁纸是一款面向 **Windows 桌面** 的动态壁纸方案。它尊重系统原生行为：全屏状态通过两组 `SetWinEventHook`（系统事件 + 对象事件）事件驱动，并以 2s 周期调和兜底；电源状态通过 `WM_POWERBROADCAST` / `PBT_APMPOWERSTATUSCHANGE` 感知。视频与网页壁纸分别运行在独立子进程（`mpv.exe` 与壳的 `--wp-proc` 模式），主窗口 UI 亦为独立子进程 `mirrorstar-ui.exe`（关闭主窗口即结束该进程，托盘隐藏则保留进程并在空闲超时后回收），图片与 GIF 在壳进程内渲染，在沉浸感与稳定性之间取得平衡。
+镜星壁纸是一款面向 **Windows 桌面** 的动态壁纸方案。它尊重系统原生行为：全屏状态通过两组 `SetWinEventHook`（系统事件 + 对象事件）事件驱动，并以 500ms 轻量探针 + 2s 周期调和兜底；电源状态通过 `WM_POWERBROADCAST` / `PBT_APMPOWERSTATUSCHANGE` 感知。视频与网页壁纸分别运行在独立子进程（`mpv.exe` 与壳的 `--wp-proc` 模式），主窗口 UI 亦为独立子进程 `mirrorstar-ui.exe`（关闭主窗口即结束该进程，托盘隐藏则保留进程并在空闲超时后回收），GIF 与需要回退 WorkerW 的图片在壳进程内渲染（原生格式静态图直接调系统 API、无渲染器），在沉浸感与稳定性之间取得平衡。
 
 - **资源占用随壁纸类型而异**：静态图片优先走系统原生壁纸 API（WebP/ICO 回退 WorkerW；无额外常驻渲染进程）；GIF 由 `image` 在壳进程内逐帧解码（默认帧像素内存预算 40 MB，`[gif] max_memory_mb`，范围 10–500 MB）；视频由独立 `mpv.exe` 子进程渲染；网页（本地 HTML/HTM）由壳的 `--wp-proc` 子进程内 WebView2 渲染。
-- **事件驱动感知为主**：全屏状态由系统事件与对象事件两组 WinEvent 回调驱动（对象事件覆盖独占全屏的 `LOCATIONCHANGE` / `STATECHANGE`），另有 2s 周期调和兜底；电源状态变化为 `PBT_APMPOWERSTATUSCHANGE` 回调；显示器热插拔（3 秒）与视频渲染器存活看护（5 秒）为低频周期检查。整体为事件驱动 + 低频兜底，并非高频轮询。
-- **子进程隔离**：视频与网页壁纸分别运行在独立 `mpv.exe` / `--wp-proc` 子进程，主窗口 UI 为按需启动的独立进程；这些子进程崩溃不会拖垮壳进程与其它类型壁纸（图片 / GIF 在壳进程内渲染，与壳同生共死）。
-- **多显示器支持**：每屏独立设置壁纸，支持三种多屏排列（每屏独立 / 每屏同图 / 跨屏合并）。
+- **事件驱动感知为主**：全屏状态由系统事件与对象事件两组 WinEvent 回调驱动（对象事件覆盖独占全屏的 `LOCATIONCHANGE` / `STATECHANGE`），另有 500ms 轻量探针与 2s 周期调和兜底；电源状态变化为 `PBT_APMPOWERSTATUSCHANGE` 回调；显示器热插拔（3 秒）与视频渲染器存活看护（5 秒）为低频周期检查。整体为事件驱动 + 低频兜底，并非高频轮询。
+- **子进程隔离**：视频与网页壁纸分别运行在独立 `mpv.exe` / `--wp-proc` 子进程，主窗口 UI 为按需启动的独立进程；这些子进程崩溃不会拖垮壳进程与其它类型壁纸（GIF 与走 WorkerW 的图片在壳进程内渲染，与壳同生共死；原生格式静态图无渲染器）。
+- **多显示器支持**：每屏独立设置壁纸，支持三种多屏排列（每屏独立 / 每屏同图 / 跨屏视觉合并）。
 - **四种壁纸类型**：视频 / GIF / 静态图片 / 网页（本地 HTML/HTM），覆盖主流动态壁纸需求。
 
 ## 项目定位
@@ -31,7 +31,7 @@ MirrorStar Wallpaper 基于 Rust + Tauri v2 打造，支持视频、GIF、静态
 
 ### 核心优势
 
-- **轻量常驻**：托盘壳空闲 private ≈7.7 MB / WS ≈21.7 MB（2026-11-24 dev 实测，1080p 视频播放、UI 关闭；详见[性能文档 §22](./docs/02-架构与技术栈/09-性能优化-Performance.md)）；主窗口 UI 按需启动、关闭即退出；原生支持格式的静态图片走系统原生壁纸 API，无额外渲染进程。
+- **轻量常驻**：UI 关闭时壳进程 Private 7.7–8.7 MB / WS 21.7–22.9 MB（2026-11-24 dev 实测，1080p 视频播放/暂停；详见[性能文档 §22](./docs/02-架构与技术栈/09-性能优化-Performance.md)）；主窗口 UI 按需启动、关闭即退出；原生支持格式的静态图片走系统原生壁纸 API，无额外渲染进程。
 - **原生与隔离**：Rust + Slint 原生 UI，无 Electron / WebView 主窗口；视频与网页壁纸分别在 `mpv.exe` / `--wp-proc` 子进程，崩溃隔离。
 - **开源免费、本地优先**：GPL-2.0-or-later，无账号 / 云依赖；网页壁纸只接受本地文件，远程白名单默认空。
 - **行为可控**：全屏 `none` / `pause` / `terminate`、电池暂停、轮换池 / 算法、纯净模式、托盘常驻。
@@ -39,7 +39,7 @@ MirrorStar Wallpaper 基于 Rust + Tauri v2 打造，支持视频、GIF、静态
 ### 客观短板
 
 - **内容生态**：无 Steam 创意工坊 / 百万级内容库；无 3D / 2D 场景编辑器、无脚本化鼠标交互壁纸（仅有穿透 / 交互模式切换）、无 Android 伴侣、无 RGB 联动。
-- **类型与扩展**：仅视频 / GIF / 图片 / 本地 HTML，不支持网页 URL / YouTube、Unity / Godot、GLSL 着色器、应用程序壁纸。
+- **类型与扩展**：仅视频 / GIF / 图片 / 本地 HTML（不支持任意远程网页 URL；wp-proc 白名单默认仅放行 localhost/127.0.0.1），不支持 YouTube、Unity / Godot、GLSL 着色器、应用程序壁纸。
 - **生态与验证**：Windows-only、项目规模较小、缺少独立第三方横向评测；竞品运行时数据官方普遍未公开，且没有同条件实测，不能得出“最省内存 / 最快”的结论。
 
 ### 适合 / 不适合
@@ -58,19 +58,19 @@ MirrorStar Wallpaper 基于 Rust + Tauri v2 打造，支持视频、GIF、静态
     - 由 WebView2 在壳的 `--wp-proc` 子进程中渲染，需系统已安装 WebView2 Runtime
     - 添加时要求绝对本地路径，`http/https` URL 不能作为壁纸源直接添加
     - wp-proc 的远程域名白名单默认为空（仅放行 `localhost` / `127.0.0.1`）
-- **WorkerW 原生嵌入**：壁纸渲染在桌面图标层下方，不影响桌面交互与右键菜单
+- **桌面层原生嵌入**：Win10 走 WorkerW，Win11 raised desktop 下为 Progman 的 layered 子窗口；壁纸渲染在桌面图标层下方，不影响桌面交互与右键菜单
 - **多显示器支持**：每屏独立设置壁纸，支持三种多屏排列
   - `per_monitor`：每屏独立
   - `all_same`：每屏同图
-  - `span`：跨屏合并
+  - `span`：跨屏视觉合并（当前为每屏一个渲染器覆盖虚拟桌面，非单渲染器合成）
 - **全屏处置策略**：按 `[pause] fullscreen_action` 执行，默认 `terminate`
   - `none`：不处置
   - `pause`：暂停，退出全屏即时恢复
-  - `terminate`：终止渲染子进程，退出全屏冷启动恢复
-  - 检测：系统 / 对象 WinEvent 事件驱动 + 2s 周期调和兜底
+  - `terminate`：视频/网页终止渲染子进程，退出全屏冷启动恢复；GIF/图片仅暂停，退出全屏直接恢复
+  - 检测：系统 / 对象 WinEvent 事件驱动 + 500ms 轻量探针 + 2s 周期调和兜底
   - 电池：`[pause] pause_on_battery`（默认关闭）可按电源状态暂停
 - **播放控制**：暂停 / 恢复 / 音量 / 静音 / 播放速度（按渲染器能力生效；GIF 支持速度调节，图片无音视频控制）
-- **子进程隔离**：视频 / 网页壁纸分别运行在独立 `mpv.exe` / `--wp-proc` 子进程，其崩溃不影响壳与其它壁纸；图片 / GIF 在壳进程内渲染
+- **子进程隔离**：视频 / 网页壁纸分别运行在独立 `mpv.exe` / `--wp-proc` 子进程，其崩溃不影响壳与其它壁纸；GIF 与走 WorkerW 的图片在壳进程内渲染，原生格式静态图无渲染器
 - **壁纸轮换**
   - 定时：`[rotation] interval_minutes`，默认 30，范围 1–1440 分钟
   - 候选：可组合候选池
@@ -89,7 +89,7 @@ MirrorStar Wallpaper 基于 Rust + Tauri v2 打造，支持视频、GIF、静态
 
 | 层 | 技术 | 说明 |
 |---|---|---|
-| 应用壳 | Tauri v2.11（启用 `tray-icon`） | 仅作壳：托盘 / 壁纸引擎 / 轮换调度 / 命令桥 / UI 子进程管理 |
+| 应用壳 | Tauri v2.11（启用 `tray-icon`）+ `src-tauri` 项目代码 | Tauri 提供托盘、对话框、自启、生命周期与打包；壁纸引擎、轮换调度、命令桥、UI 子进程管理由壳内项目代码实现 |
 | 主窗口 UI | Slint 1.18（软件渲染） | 原生声明式 UI，独立子进程 `mirrorstar-ui.exe`，无 Web 运行时 |
 | Windows API | windows-rs 0.58 | Win32 绑定（桌面嵌入、事件钩子、进程 / 作业管理等） |
 | 视频播放 | mpv.exe | 外部子进程；查找顺序：`<exe_dir>/mpv/` → 回溯仓库根 `mpv/`（开发模式）→ 系统 PATH |
@@ -98,7 +98,7 @@ MirrorStar Wallpaper 基于 Rust + Tauri v2 打造，支持视频、GIF、静态
 | 异步运行时 | tokio 1.52 | `rt` / `rt-multi-thread` / `macros` / `time` / `fs` / `sync` / `io-util` |
 | IPC | 三协议 | 壳↔UI：`mirrorstar-core::ui_proto` NDJSON over stdio；壳↔mpv：mpv 原生 JSON 命名管道；壳↔网页渲染子进程（`--wp-proc`）：自定义命名管道 |
 
-> 主窗口已由 Tauri 内嵌 Web 视图改为**独立原生 UI 子进程**（Slint）；壳不再创建任何 WebView 主窗口（`app.windows = []`），仅保留托盘、壁纸引擎、轮换调度、命令桥与 UI 子进程管理。原前端构建产物及其工具链已随重构删除，仓库不含任何前端构建链。
+> 主窗口已由 Tauri 内嵌 Web 视图改为**独立原生 UI 子进程**（Slint）；壳不再创建任何 WebView 主窗口（`app.windows = []`）。Tauri 仅提供托盘、对话框、自启、生命周期与打包；壁纸引擎、轮换调度、命令桥与 UI 子进程管理由 `src-tauri` 项目代码实现。原前端构建产物及其工具链已随重构删除，仓库不含任何前端构建链。
 
 ## 项目结构
 
@@ -136,7 +136,7 @@ mirrorstar-wallpaper/
 #### 环境要求
 
 - Windows 10 / 11
-- Rust 1.80+（`rust-toolchain.toml` 锁定 stable 通道）
+- Rust 1.92+（Slint 1.18 的 MSRV；`rust-toolchain.toml` 锁定 stable 通道）
 - MSVC Build Tools（Visual Studio 2022，"Desktop development with C++" 工作负载，含 Windows SDK）
 - Tauri CLI 2.11+（`cargo install tauri-cli --version "^2.11" --locked`；当前验证 2.12.1）
 
@@ -198,7 +198,7 @@ cargo clean   # 删除整个 target/，下次构建自动复现
 
 - **添加壁纸**：将视频 / GIF / 图片 / 网页（本地 HTML/HTM）资源加入轮换池，即可作为动态壁纸。
 - **切换类型**：视频 / GIF / 图片 / 网页四种类型可按需自由切换。
-- **全屏处置**：进入全屏应用窗口时按 `[pause] fullscreen_action` 执行 `none` / `pause` / `terminate`（默认 `terminate`，退出全屏后冷启动恢复；选 `pause` 则即时恢复）；电池供电时也可选择暂停以避免额外耗电。
+- **全屏处置**：进入全屏应用窗口时按 `[pause] fullscreen_action` 执行 `none` / `pause` / `terminate`（默认 `terminate`：视频/网页退出全屏后冷启动恢复，GIF/图片仅暂停并直接恢复；选 `pause` 则即时恢复）；电池供电时也可选择暂停以避免额外耗电。
 - **播放控制**：支持暂停 / 恢复 / 音量 / 静音 / 播放速度等控制（按壁纸类型能力生效）。
 - **壁纸轮换**：可配置多个候选池与采样算法（顺序循环 / 洗牌袋 / 纯随机），并设定轮换间隔。
 - **托盘驻留**：应用默认驻留系统托盘；主窗口由独立 UI 子进程按需启动。关闭主窗口会立即结束该 UI 子进程；通过托盘隐藏时保留进程并在 300s 空闲后回收，再次打开时重新拉起。
@@ -237,5 +237,5 @@ cargo clean   # 删除整个 target/，下次构建自动复现
 
 第三方关键组件：
 
-- **Slint 1.18（GPL-3.0 或商业双许可）**：主窗口 UI 框架。项目自身为 GPLv2+（可选择升级到 GPLv3），与 Slint 的 GPLv3 分支兼容。
+- **Slint 1.18（GPL-3.0-only / Slint 免版税许可 / 商业许可，三选一）**：主窗口 UI 框架。项目自身为 GPLv2+（可选择升级到 GPLv3），与 Slint 的 GPLv3 分支兼容。
 - **mpv.exe（GPL-2.0-or-later）**：视频播放运行时，与项目采用相同许可证，捆绑分发无兼容性问题。
