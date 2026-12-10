@@ -1283,7 +1283,7 @@ mod tests {
         // 使用一个非零 sentinel 值验证 raw() getter 语义。
         // 使用 std::mem::forget 防止 Drop 对 sentinel 调用 CloseHandle（可能误关真实句柄）。
         // Drop 的 CloseHandle 行为由 test_owned_handle_drop_invalid_handle_is_safe 验证。
-        let sentinel = HANDLE(1 as *mut _);
+        let sentinel = HANDLE(std::ptr::dangling_mut());
         let guard = OwnedHandle(sentinel);
         assert_eq!(guard.raw().0, sentinel.0, "raw() 应返回构造时的 HANDLE");
         // 阻止 Drop 对 sentinel HANDLE 调用 CloseHandle

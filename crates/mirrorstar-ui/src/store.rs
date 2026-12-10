@@ -16,7 +16,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use mirrorstar_core::config::settings::{AppConfig, Arrangement, FullscreenAction, RotationConfig};
+use mirrorstar_core::config::settings::{
+    AppConfig, Arrangement, FullscreenAction, RotationConfig, VideoQuality,
+};
 use mirrorstar_core::config::{DisplayInfo, Pool, WallpaperEntry, WallpaperType};
 use mirrorstar_core::ui_proto::{Hello, UiEvent, UnitStateDto};
 use mirrorstar_core::wallpaper::{ScalingMode, WallpaperState};
@@ -491,6 +493,14 @@ impl AppStore {
 
     pub fn speed(&self) -> f32 {
         self.speed
+    }
+
+    /// 视频画质档位（配置快照为权威来源；未加载时回退默认 Balanced）。
+    pub fn video_quality(&self) -> VideoQuality {
+        self.config
+            .as_ref()
+            .map(|c| c.video.quality)
+            .unwrap_or_default()
     }
 
     pub fn set_speed(&mut self, speed: f32) {
@@ -1059,11 +1069,17 @@ impl AppStore {
         // 播放三键启用条件为"存在可用目标"（见 [`Self::has_target`]），而非"存在选中显示器"：
         // 后者会让 `all_same` / `span` 排列下（选择固定为 `"all"`）默认进入时整体禁用。
         let buttons = settings::playback_buttons(self.playback, self.has_target());
-        let (fullscreen_action, pause_on_battery) = self
+        let (fullscreen_action, pause_on_battery, hdr_passthrough) = self
             .config
             .as_ref()
-            .map(|c| (c.pause.fullscreen_action, c.pause.pause_on_battery))
-            .unwrap_or((FullscreenAction::Terminate, false));
+            .map(|c| {
+                (
+                    c.pause.fullscreen_action,
+                    c.pause.pause_on_battery,
+                    c.video.hdr_passthrough,
+                )
+            })
+            .unwrap_or((FullscreenAction::Terminate, false, false));
         let rotation = self.rotation.as_ref();
         // 目标显示器下拉索引：按 [`Self::display_index`] 对当前排列的选项取命中位置。
         let display_index = self.display_index();
@@ -1097,6 +1113,7 @@ impl AppStore {
             muted: self.muted,
             auto_start: self.auto_start,
             pause_on_battery,
+            hdr_passthrough,
             interaction_mode: self.interaction_mode,
             audio_controls_enabled: !self.audio_disabled,
             desktop_ok: self.desktop_ok,
@@ -1221,6 +1238,8 @@ pub struct AppView {
     pub muted: bool,
     pub auto_start: bool,
     pub pause_on_battery: bool,
+    /// HDR 直通（实验开关，配置快照为权威来源；旧配置缺省为 `false`）。
+    pub hdr_passthrough: bool,
     pub interaction_mode: bool,
     /// 音量/静音控件是否可用（音频设备不可用时禁用）。
     pub audio_controls_enabled: bool,
@@ -1853,6 +1872,22 @@ mod tests {
         assert!(view.audio_controls_enabled);
         assert_eq!(view.rotation_interval, 30);
         assert!(view.about_version.contains("MirrorStar Wallpaper v"));
+    }
+
+    #[test]
+    fn hdr_passthrough_projects_from_config_and_defaults_false() {
+        let mut store = AppStore::default();
+        assert!(
+            !store.view().hdr_passthrough,
+            "未加载配置（或旧配置缺省）时 HDR 直通应默认关闭"
+        );
+
+        let config: AppConfig = serde_json::from_value(json!({
+            "video": { "hdr_passthrough": true },
+        }))
+        .expect("config deserializes");
+        store.apply_config(config);
+        assert!(store.view().hdr_passthrough, "配置开启后视图应投影为 true");
     }
 
     #[test]

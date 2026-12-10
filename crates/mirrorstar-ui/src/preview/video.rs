@@ -304,6 +304,18 @@ fn run_control_worker(
                     } else {
                         connected = true;
                         log("预览 mpv IPC 已连接");
+                        // copy 降级保护：IPC 连上后一次性检查 `hwdec-current`（≤1s 短轮询），
+                        // 检查完立即继续控制循环，不新增常驻线程。正常硬解不写日志、不改队列。
+                        if let Some(hwdec) = probe_hwdec_current(&mut client) {
+                            if is_copy_hwdec(&hwdec) {
+                                log(format!(
+                                    "预览 mpv 硬件解码为 copy 模式（hwdec-current={hwdec}），关闭解码队列以避免额外 GPU 拷贝"
+                                ));
+                                if let Err(e) = client.set_property("vd-queue-enable", "no") {
+                                    log(format!("关闭预览 mpv 解码队列失败：{e}"));
+                                }
+                            }
+                        }
                     }
                 }
                 ConnectAction::Wait => {}
@@ -412,6 +424,43 @@ fn should_show(shown: bool, ready: bool, elapsed: Duration, fallback: Duration) 
     !shown && (ready || elapsed >= fallback)
 }
 
+/// 判断 hwdec 取值是否为 copy 模式（如 `d3d11va-copy`）。
+fn is_copy_hwdec(value: &str) -> bool {
+    value.contains("-copy")
+}
+
+/// 一次性探测预览 mpv 当前的 `hwdec-current`（最多约 1s，间隔约 100ms）。
+///
+/// 返回首个非空取值（已去空白并转小写）；超预算仍为空则返回 `None`，由调用方决定
+/// 是否记录日志。仅在 IPC 连接成功后调用一次，不新增常驻线程——探测结束立即回到
+/// 控制循环。
+fn probe_hwdec_current(client: &mut MpvIpcClient) -> Option<String> {
+    /// 探测总预算。
+    const PROBE_BUDGET: Duration = Duration::from_secs(1);
+    /// 两次查询之间的间隔。
+    const PROBE_INTERVAL: Duration = Duration::from_millis(100);
+    /// 单次属性查询超时（远短于默认 2s，避免占用控制线程过久）。
+    const PROPERTY_TIMEOUT: Duration = Duration::from_millis(200);
+
+    let start = Instant::now();
+    loop {
+        let value = client
+            .get_property_with_timeout("hwdec-current", PROPERTY_TIMEOUT)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
+        if let Some(value) = value {
+            let normalized = value.trim().to_ascii_lowercase();
+            if !normalized.is_empty() {
+                return Some(normalized);
+            }
+        }
+        if start.elapsed() >= PROBE_BUDGET {
+            return None;
+        }
+        std::thread::sleep(PROBE_INTERVAL);
+    }
+}
+
 /// 解析 mpv `pause` 属性值（兼容 JSON 布尔与 `yes`/`no` 字符串）。
 fn parse_pause(value: &serde_json::Value) -> bool {
     match value.as_bool() {
@@ -515,6 +564,22 @@ pub fn progress_fraction(pos: f64, dur: f64) -> f32 {
 }
 
 /// 构建预览 mpv 参数（纯函数，便于单测）。最后一项是视频路径。
+///
+/// ## 预览是"画质档播放器"
+///
+/// 预览不是缩略图，而是当播放器用：画质优先，资源可以比壁纸宽松。因此这里固定使用
+/// 画质档缩放（`scale/cscale=ewa_lanczossharp`、`dscale=hermite`）并开 `hdr-compute-peak=auto`，
+/// 缓存/后退缓冲按播放器给足，另开 3 帧小队列吸收解码抖动。
+///
+/// 与壁纸侧参数的刻意差异：
+/// - `--d3d11-flip` 保持预览默认 `yes`（不抄壁纸的 `no`，预览不嵌入 WorkerW）；
+/// - 不传 `--panscan`（预览由宿主子窗口铺满，不需要几何铺排）；
+/// - 无 HDR 直通参数（`--target-colorspace-hint*`），`--tone-mapping` 保持 mpv 默认 `auto`
+///   （不换 `clip`）；
+/// - 不写 mpv 日志文件；
+/// - 音频保持播放器行为（不额外禁音轨），仅按 `volume`/`muted` 传初始值。
+///
+/// `d3d11va-copy` 下的队列降级见 [`probe_hwdec_current`]：IPC 连上后一次性检查。
 fn build_mpv_args(
     host: HWND,
     pipe_name: &str,
@@ -537,6 +602,27 @@ fn build_mpv_args(
         "--auto-window-resize=no".to_string(),
         "--hwdec=auto".to_string(),
         "--vo=gpu".to_string(),
+        // 画质档（固定）：预览不随 SDR/HDR 或壁纸档位切换。
+        // `tone-mapping` 保持默认 auto，不换 clip。
+        "--scale=ewa_lanczossharp".to_string(),
+        "--cscale=ewa_lanczossharp".to_string(),
+        "--dscale=hermite".to_string(),
+        "--hdr-compute-peak=auto".to_string(),
+        // 面向播放的缓存：10s 时间缓存、2s 预读、100MiB 后退缓冲、256MiB 解复用上限
+        // （上限非预分配）。壁纸侧的 0.5s 缓存不适合手动 seek/暂停的播放器场景。
+        "--cache=yes".to_string(),
+        "--cache-secs=10".to_string(),
+        "--demuxer-readahead-secs=2".to_string(),
+        "--demuxer-max-back-bytes=104857600".to_string(),
+        "--demuxer-max-bytes=268435456".to_string(),
+        // 小解码队列：3 帧 / 0.2s / 128MiB，吸收解码与调度抖动；
+        // `d3d11va-copy` 下会放大额外拷贝，由 IPC 连接的 copy 检查关闭。
+        "--vd-queue-enable=yes".to_string(),
+        "--vd-queue-max-samples=3".to_string(),
+        "--vd-queue-max-secs=0.2".to_string(),
+        "--vd-queue-max-bytes=134217728".to_string(),
+        // 软解线程自动（0 = 由 lavc 决定）；硬解时该参数不参与。
+        "--vd-lavc-threads=0".to_string(),
         format!("--volume={}", volume.clamp(0.0, 100.0)),
         // 不抢焦点、不处理键盘（避免预览期间窃取主窗口交互）；播放控制改走 IPC。
         "--focus-on=never".to_string(),
@@ -645,6 +731,77 @@ mod tests {
         assert!(args
             .iter()
             .any(|a| a == r"--input-ipc-server=\\.\pipe\mirrorstar-preview-mpv-7-3"));
+    }
+
+    #[test]
+    fn mpv_args_use_quality_profile_and_player_buffers() {
+        let host = HWND(0x1234 as *mut core::ffi::c_void);
+        let args = build_mpv_args(
+            host,
+            "mirrorstar-preview-mpv-1-0",
+            r"C:\videos\a.mp4",
+            50.0,
+            true,
+        );
+        for expected in [
+            "--scale=ewa_lanczossharp",
+            "--cscale=ewa_lanczossharp",
+            "--dscale=hermite",
+            "--hdr-compute-peak=auto",
+            "--cache=yes",
+            "--cache-secs=10",
+            "--demuxer-readahead-secs=2",
+            "--demuxer-max-back-bytes=104857600",
+            "--demuxer-max-bytes=268435456",
+            "--vd-queue-enable=yes",
+            "--vd-queue-max-samples=3",
+            "--vd-queue-max-secs=0.2",
+            "--vd-queue-max-bytes=134217728",
+            "--vd-lavc-threads=0",
+            "--hwdec=auto",
+            "--vo=gpu",
+            "--loop-file=yes",
+        ] {
+            assert!(
+                args.iter().any(|a| a == expected),
+                "预览参数缺少 {expected}：{args:?}"
+            );
+        }
+        assert!(args.iter().any(|a| a == "--mute=yes"));
+        assert!(args.iter().any(|a| a.starts_with("--wid=")));
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with(r"--input-ipc-server=\\.\pipe\")));
+    }
+
+    #[test]
+    fn mpv_args_omit_wallpaper_only_and_clip_options() {
+        let host = HWND(0x1234 as *mut core::ffi::c_void);
+        let args = build_mpv_args(
+            host,
+            "mirrorstar-preview-mpv-1-0",
+            r"C:\videos\a.mp4",
+            50.0,
+            false,
+        );
+        // 预览不抄壁纸：tone-mapping 保持默认 auto，不换 clip；不传 flip 覆盖（保持默认 yes）；
+        // 不传 panscan；不做 HDR 直通。
+        assert!(!args.iter().any(|a| a.starts_with("--tone-mapping")));
+        assert!(!args.iter().any(|a| a.starts_with("--d3d11-flip")));
+        assert!(!args.iter().any(|a| a.starts_with("--panscan")));
+        assert!(!args
+            .iter()
+            .any(|a| a.starts_with("--target-colorspace-hint")));
+        assert!(!args.iter().any(|a| a.contains("clip")));
+    }
+
+    #[test]
+    fn is_copy_hwdec_matches_copy_variants_only() {
+        assert!(is_copy_hwdec("d3d11va-copy"));
+        assert!(is_copy_hwdec("dxva2-copy"));
+        assert!(!is_copy_hwdec("d3d11va"));
+        assert!(!is_copy_hwdec("no"));
+        assert!(!is_copy_hwdec(""));
     }
 
     #[test]

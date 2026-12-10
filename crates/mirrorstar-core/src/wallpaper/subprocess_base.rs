@@ -244,7 +244,7 @@ impl SubprocessRendererBase {
                 let _ = SetPropW(
                     hwh,
                     WALLPAPER_WINDOW_PROP,
-                    HANDLE(1 as *mut core::ffi::c_void),
+                    HANDLE(std::ptr::dangling_mut::<core::ffi::c_void>()),
                 );
             }
         }

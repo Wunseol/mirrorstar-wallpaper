@@ -552,7 +552,7 @@ impl DesktopIntegrator {
         let needs_refresh = self
             .cached_displays
             .as_ref()
-            .map_or(true, |(_, ts)| ts.elapsed() >= DISPLAY_CACHE_TTL);
+            .is_none_or(|(_, ts)| ts.elapsed() >= DISPLAY_CACHE_TTL);
         if needs_refresh {
             let displays = enumerate_displays();
             self.cached_displays = Some((displays, std::time::Instant::now()));

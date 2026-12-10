@@ -1581,6 +1581,7 @@ fn apply_view(ui: &MainWindow, view: &AppView) {
     ui.set_desktop_ok(view.desktop_ok);
     ui.set_auto_start(view.auto_start);
     ui.set_pause_on_battery(view.pause_on_battery);
+    ui.set_hdr_passthrough(view.hdr_passthrough);
     ui.set_interaction_mode(view.interaction_mode);
     // ── Task 7 轮换 ──
     ui.set_rotation_enabled(view.rotation_enabled);
@@ -1606,6 +1607,10 @@ fn apply_static_options(ui: &MainWindow) {
         &settings::FULLSCREEN_LABELS,
     ));
     ui.set_order_options(option_model(&settings::ORDERS, &settings::ORDER_LABELS));
+    ui.set_video_quality_options(option_model(
+        &settings::VIDEO_QUALITIES,
+        &settings::VIDEO_QUALITY_LABELS,
+    ));
 }
 
 /// 把「值表 + 标签表」投影为 Slint 下拉模型。
@@ -1843,6 +1848,16 @@ fn refresh_settings(
     if write_interval {
         ui.set_rotation_interval_text(SharedString::from(rotation_interval_text));
     }
+
+    let (video_quality_index, video_quality_hint) = {
+        let quality = lock(store).video_quality();
+        (
+            settings::video_quality_index(quality),
+            settings::video_quality_hint(quality),
+        )
+    };
+    ui.set_video_quality_index(video_quality_index);
+    ui.set_video_quality_hint(SharedString::from(video_quality_hint));
 }
 
 /// `OptionItemData` → Slint `OptionItem` 模型。
@@ -3066,6 +3081,80 @@ fn install_settings_handlers(
                     after: AfterMutation::Settings,
                     revert: Revert::None,
                     error_label: "设置全屏处置",
+                },
+            );
+        });
+    }
+
+    // ── 视频画质（配置字段，走 update_config 深合并）──
+    {
+        let client = Arc::clone(client);
+        let store = Arc::clone(store);
+        let gstate = Arc::clone(gstate);
+        let ui_weak = ui.as_weak();
+        ui.on_video_quality_selected(move |index: i32| {
+            let Some(value) = settings::value_at(&settings::VIDEO_QUALITIES, index) else {
+                return;
+            };
+            if settings::video_quality_from_value(value).is_none() {
+                return;
+            }
+            let patch = json!({ "video": { "quality": value } });
+            let payload = lock(&store).merge_config_patch(&patch);
+            let Some(config) = payload else {
+                if let Some(ui) = ui_weak.upgrade() {
+                    show_toast(&ui, settings::TOAST_ERROR, "设置失败：配置尚未加载");
+                }
+                return;
+            };
+            if let Some(ui) = ui_weak.upgrade() {
+                after_store_change(&ui, &store, &gstate);
+            }
+            enqueue_mutation(
+                &ui_weak,
+                &client,
+                &store,
+                &gstate,
+                Mutation {
+                    command: "update_config",
+                    args: json!({ "config": config }),
+                    after: AfterMutation::Settings,
+                    revert: Revert::None,
+                    error_label: "设置视频画质",
+                },
+            );
+        });
+    }
+
+    // ── HDR 直通（实验开关，配置字段，走 update_config 深合并）──
+    {
+        let client = Arc::clone(client);
+        let store = Arc::clone(store);
+        let gstate = Arc::clone(gstate);
+        let ui_weak = ui.as_weak();
+        ui.on_hdr_passthrough_toggled(move |value: bool| {
+            let patch = json!({ "video": { "hdr_passthrough": value } });
+            let payload = lock(&store).merge_config_patch(&patch);
+            let Some(config) = payload else {
+                if let Some(ui) = ui_weak.upgrade() {
+                    show_toast(&ui, settings::TOAST_ERROR, "设置失败：配置尚未加载");
+                }
+                return;
+            };
+            if let Some(ui) = ui_weak.upgrade() {
+                after_store_change(&ui, &store, &gstate);
+            }
+            enqueue_mutation(
+                &ui_weak,
+                &client,
+                &store,
+                &gstate,
+                Mutation {
+                    command: "update_config",
+                    args: json!({ "config": config }),
+                    after: AfterMutation::Settings,
+                    revert: Revert::None,
+                    error_label: "设置 HDR 直通",
                 },
             );
         });

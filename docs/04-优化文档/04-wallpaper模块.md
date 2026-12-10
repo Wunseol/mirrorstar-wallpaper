@@ -453,9 +453,9 @@ wallpaper 模块是项目最大且最复杂的模块，整体架构清晰：`Wal
 | 新增参数 | 作用 |
 |---|---|
 | `--vd-lavc-threads=4` | 限制视频解码线程数（mpv 默认 0 = 按 CPU 核数自动上探，最多 16）。帧级多线程解码为每条线程保留参考帧缓冲（1080p 单帧 ≈3MB、4K ≈12MB）。固定 4 对 1080p/4K 软解仍流畅，同时显著压低线程缓冲上限；`--hwdec=auto` 硬件解码时不参与软解线程创建，无副作用 |
-| `--demuxer-readahead-secs=0.5` | demuxer 前向预读时间窗由默认 1s 减半。`--cache=no` 下无 stream 缓存层，但 demuxer 仍按本参数预读数据包进入其包队列；降低该值直接压缩该队列内存，本地文件循环播放 0.5s 预读绰绰有余 |
+| `--demuxer-readahead-secs=0.5` | 配合 `--cache-secs=0.5` 的小缓存，压缩前向预读窗口。2026-12 实测 1080p165Hz 下 4K60 循环间隙约 15–17ms → 13–14ms，mpv WS 约 +19MB；默认 cache=yes 的间隙波动更大、内存更高 |
 
-**既有限流参数全部保留**：`--cache=no`、`--vd-queue-max-bytes=16777216`、`--ad-queue-max-bytes=4194304`、`--demuxer-max-back-bytes=0`、`--cache-secs=0`、`--hwdec=auto`、`--vo=gpu` 等。
+**默认小队列**：`--vd-queue-enable=yes` + 5 帧/0.2s/192MB，用于吸收解码/调度抖动；4K60 保持原生 `d3d11va`（GPU 8.4–8.6%），深层队列会退化为 `d3d11va-copy`（GPU 约 33%），禁止。其余保留：`--ad-queue-max-bytes=4194304`、`--demuxer-max-back-bytes=0`、`--hwdec=auto`、`--vo=gpu` 等。2026-12 循环点优化将 `--cache` 由 `no` 改为 `yes`，并启用 `--cache-secs=0.5`；不再使用 `--cache-secs=0`。
 
 > **硬约束（勿破坏）**：**禁止新增 `--demuxer-max-bytes=`**。该参数会把解复用器缓冲上限清零，导致 demuxer 无法缓冲任何数据包（`Too many packets in the demuxer packet queues: 0 packets`），mpv 立即 video EOF + `No media data to loop` 退出（约 0.2s），已嵌入壁纸层的空窗口被销毁 → 桌面黑屏 + 设置失败。
 

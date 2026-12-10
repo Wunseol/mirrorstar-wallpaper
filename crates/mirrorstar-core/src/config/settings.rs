@@ -386,6 +386,47 @@ pub enum Order {
     PseudoRandom,
 }
 
+/// 视频画质档位（mpv 缩放滤镜组合）。
+///
+/// 内容感知策略：性能/均衡启动时用 `bicubic`，播放后探测到 SDR 再切
+/// `spline36`；HDR 保持 `bicubic`。画质档亮度/色度始终 `ewa_lanczossharp`。
+/// 性能与均衡当前滤镜行为相同，保留两档以便后续参数分化。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoQuality {
+    /// 性能：低成本优先
+    Performance,
+    /// 均衡：兼顾画质与成本（默认）
+    #[default]
+    Balanced,
+    /// 画质：亮度/色度均使用高质量缩放
+    Quality,
+}
+
+impl VideoQuality {
+    /// 按视频色彩空间选择亮度/色度缩放滤镜。
+    ///
+    /// - `None`（尚未探测）：使用启动默认（bicubic；画质档 ewa）；
+    /// - `Some(false)`（SDR）：性能/均衡用 spline36，画质仍 ewa；
+    /// - `Some(true)`（HDR）：性能/均衡保持 bicubic，画质仍 ewa。
+    pub fn filters_for(self, is_hdr: Option<bool>) -> (&'static str, &'static str) {
+        match (self, is_hdr) {
+            (Self::Quality, _) => ("ewa_lanczossharp", "ewa_lanczossharp"),
+            (Self::Performance | Self::Balanced, Some(false)) => ("spline36", "spline36"),
+            (Self::Performance | Self::Balanced, _) => ("bicubic", "bicubic"),
+        }
+    }
+
+    /// HDR 峰值计算开关（mpv `--hdr-compute-peak`）。
+    /// 性能/均衡关闭以省 GPU；画质保留逐帧峰值。
+    pub fn hdr_compute_peak(self) -> &'static str {
+        match self {
+            Self::Performance | Self::Balanced => "no",
+            Self::Quality => "auto",
+        }
+    }
+}
+
 /// 视频配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoConfig {
@@ -395,6 +436,15 @@ pub struct VideoConfig {
     /// 播放速度
     #[serde(default = "default_speed")]
     pub speed: f32,
+    /// 画质档位（旧配置缺省时按均衡处理）
+    #[serde(default)]
+    pub quality: VideoQuality,
+    /// HDR 直通（实验，默认关闭）：开启后视频启动参数追加色彩空间提示，
+    /// 由 mpv 直接按视频色彩空间输出，不做 SDR tone mapping。
+    ///
+    /// 旧配置缺省时按 `false` 处理（宽松反序列化）。
+    #[serde(default)]
+    pub hdr_passthrough: bool,
 }
 
 impl Default for VideoConfig {
@@ -402,6 +452,8 @@ impl Default for VideoConfig {
         Self {
             hwdec: default_true(),
             speed: default_speed(),
+            quality: VideoQuality::default(),
+            hdr_passthrough: false,
         }
     }
 }
@@ -645,6 +697,15 @@ mod tests {
             (config.video.speed - 1.0).abs() < f32::EPSILON,
             "speed should default to 1.0"
         );
+        assert_eq!(
+            config.video.quality,
+            VideoQuality::Balanced,
+            "quality should default to Balanced"
+        );
+        assert!(
+            !config.video.hdr_passthrough,
+            "hdr_passthrough should default to false"
+        );
 
         // gif
         assert_eq!(
@@ -657,6 +718,64 @@ mod tests {
             crate::wallpaper::DEFAULT_BALANCED_KEEP_FRAMES,
             "balanced_keep_frames should default to DEFAULT_BALANCED_KEEP_FRAMES"
         );
+    }
+
+    // ── 视频画质滤镜映射 ─────────────────────────────────────────────
+
+    #[test]
+    fn video_config_hdr_passthrough_defaults_false() {
+        assert!(
+            !VideoConfig::default().hdr_passthrough,
+            "VideoConfig::default 的 hdr_passthrough 应为 false"
+        );
+
+        // 旧配置缺 hdr_passthrough 键 → 宽松反序列化为 false
+        let toml_str = r#"
+[video]
+hwdec = true
+speed = 1.0
+quality = "balanced"
+"#;
+        let config: AppConfig = toml::from_str(toml_str).expect("旧配置应可反序列化");
+        assert!(
+            !config.video.hdr_passthrough,
+            "旧配置缺省 hdr_passthrough 应按 false 处理"
+        );
+    }
+
+    #[test]
+    fn video_quality_filters_are_content_aware() {
+        for quality in [VideoQuality::Performance, VideoQuality::Balanced] {
+            assert_eq!(
+                quality.filters_for(None),
+                ("bicubic", "bicubic"),
+                "{quality:?} 未探测时应使用启动默认"
+            );
+            assert_eq!(
+                quality.filters_for(Some(true)),
+                ("bicubic", "bicubic"),
+                "{quality:?} HDR 应保持 bicubic"
+            );
+            assert_eq!(
+                quality.filters_for(Some(false)),
+                ("spline36", "spline36"),
+                "{quality:?} SDR 应使用 spline36"
+            );
+        }
+        for is_hdr in [None, Some(false), Some(true)] {
+            assert_eq!(
+                VideoQuality::Quality.filters_for(is_hdr),
+                ("ewa_lanczossharp", "ewa_lanczossharp"),
+                "画质档应始终使用 EWA"
+            );
+        }
+    }
+
+    #[test]
+    fn video_quality_hdr_compute_peak_mapping() {
+        assert_eq!(VideoQuality::Performance.hdr_compute_peak(), "no");
+        assert_eq!(VideoQuality::Balanced.hdr_compute_peak(), "no");
+        assert_eq!(VideoQuality::Quality.hdr_compute_peak(), "auto");
     }
 
     // ── TOML round-trip ───────────────────────────────────────────────
@@ -682,6 +801,8 @@ mod tests {
             video: VideoConfig {
                 hwdec: false,
                 speed: 1.5,
+                quality: VideoQuality::Performance,
+                hdr_passthrough: true,
             },
             gif: GifConfig {
                 memory_strategy: GifMemoryStrategy::Performance,
@@ -711,6 +832,10 @@ mod tests {
         );
         assert_eq!(deserialized.video.hwdec, config.video.hwdec);
         assert!((deserialized.video.speed - config.video.speed).abs() < f32::EPSILON);
+        assert_eq!(
+            deserialized.video.hdr_passthrough, config.video.hdr_passthrough,
+            "video.hdr_passthrough round-trip"
+        );
         assert_eq!(deserialized.gif.memory_strategy, config.gif.memory_strategy);
         assert_eq!(
             deserialized.gif.balanced_keep_frames,
@@ -952,8 +1077,8 @@ arrangement = "span"
         for &s in &[0.0_f32, -1.0, f32::NAN] {
             let mut config = AppConfig {
                 video: VideoConfig {
-                    hwdec: true,
                     speed: s,
+                    ..VideoConfig::default()
                 },
                 ..AppConfig::default()
             };
@@ -971,8 +1096,8 @@ arrangement = "span"
     fn validate_keeps_video_speed_positive() {
         let mut config = AppConfig {
             video: VideoConfig {
-                hwdec: true,
                 speed: 1.5,
+                ..VideoConfig::default()
             },
             ..AppConfig::default()
         };
@@ -984,8 +1109,8 @@ arrangement = "span"
         // 边界：SPEED_MAX 本身合法
         let mut config = AppConfig {
             video: VideoConfig {
-                hwdec: true,
                 speed: crate::ipc::mpv_protocol::SPEED_MAX,
+                ..VideoConfig::default()
             },
             ..AppConfig::default()
         };
@@ -1002,8 +1127,8 @@ arrangement = "span"
         for &s in &[4.1_f32, 5.0] {
             let mut config = AppConfig {
                 video: VideoConfig {
-                    hwdec: true,
                     speed: s,
+                    ..VideoConfig::default()
                 },
                 ..AppConfig::default()
             };

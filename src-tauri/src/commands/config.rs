@@ -213,6 +213,8 @@ pub async fn update_config(
         let cfg = state.config_manager.get_config();
         engine.seed_scaling_modes(&cfg.scaling.modes);
         engine.set_playback_settings(cfg.audio.volume, cfg.audio.muted, cfg.video.speed);
+        engine.set_video_quality(cfg.video.quality);
+        engine.set_hdr_passthrough(cfg.video.hdr_passthrough);
     }
     if arrangement_changed {
         sync_arrangement_to_engine(&state, state.config_manager.get_config().arrangement).await;

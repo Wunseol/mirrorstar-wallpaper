@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 
-use mirrorstar_core::config::settings::{Arrangement, FullscreenAction, Order};
+use mirrorstar_core::config::settings::{Arrangement, FullscreenAction, Order, VideoQuality};
 use mirrorstar_core::config::DisplayInfo;
 use mirrorstar_core::wallpaper::{ScalingMode, WallpaperState};
 use serde_json::Value;
@@ -37,6 +37,48 @@ pub const FULLSCREEN_LABELS: [&str; 3] =
 /// 切换顺序（线格式值不变，仅中文标签去术语化）。
 pub const ORDERS: [&str; 3] = ["sequential", "shuffle_bag", "pseudo_random"];
 pub const ORDER_LABELS: [&str; 3] = ["顺序循环", "随机（不重复）", "随机（可重复）"];
+
+/// 视频画质档位（顺序：performance/balanced/quality）。
+pub const VIDEO_QUALITIES: [&str; 3] = ["performance", "balanced", "quality"];
+pub const VIDEO_QUALITY_LABELS: [&str; 3] = ["性能", "均衡", "画质"];
+pub const VIDEO_QUALITY_HINTS: [&str; 3] = [
+    "SDR 使用 spline36、HDR 使用 bicubic；优先控制成本。",
+    "SDR 使用 spline36、HDR 使用 bicubic；兼顾画质与成本。",
+    "亮度与色度均使用 EWA 高质量缩放，GPU 占用最高。",
+];
+
+/// `VideoQuality` → 线格式值。
+pub fn video_quality_value(quality: VideoQuality) -> &'static str {
+    match quality {
+        VideoQuality::Performance => "performance",
+        VideoQuality::Balanced => "balanced",
+        VideoQuality::Quality => "quality",
+    }
+}
+
+/// 线格式值 → `VideoQuality`（供下拉回调窄化）。
+pub fn video_quality_from_value(value: &str) -> Option<VideoQuality> {
+    match value {
+        "performance" => Some(VideoQuality::Performance),
+        "balanced" => Some(VideoQuality::Balanced),
+        "quality" => Some(VideoQuality::Quality),
+        _ => None,
+    }
+}
+
+/// `VideoQuality` → 选项表索引。
+pub fn video_quality_index(quality: VideoQuality) -> i32 {
+    index_of(&VIDEO_QUALITIES, video_quality_value(quality))
+}
+
+/// `VideoQuality` → 说明文案。
+pub fn video_quality_hint(quality: VideoQuality) -> &'static str {
+    let index = video_quality_index(quality);
+    VIDEO_QUALITY_HINTS
+        .get(index as usize)
+        .copied()
+        .unwrap_or(VIDEO_QUALITY_HINTS[1])
+}
 
 /// 「切换顺序」各选项的说明文案（设置面板下拉下方展示，索引与 [`ORDERS`] 一致）。
 pub const ORDER_HINTS: [&str; 3] = [
@@ -795,5 +837,20 @@ mod tests {
         // 无 message / 无关事件 → None
         assert!(event_toast("wallpaper-loading", &json!({})).is_none());
         assert!(event_toast("wallpaper-rotated", &json!({ "key": "all" })).is_none());
+    }
+
+    #[test]
+    fn video_quality_mapping_roundtrip() {
+        for (quality, value, index) in [
+            (VideoQuality::Performance, "performance", 0),
+            (VideoQuality::Balanced, "balanced", 1),
+            (VideoQuality::Quality, "quality", 2),
+        ] {
+            assert_eq!(video_quality_value(quality), value);
+            assert_eq!(video_quality_from_value(value), Some(quality));
+            assert_eq!(video_quality_index(quality), index);
+            assert!(!video_quality_hint(quality).is_empty());
+        }
+        assert_eq!(video_quality_from_value("unknown"), None);
     }
 }

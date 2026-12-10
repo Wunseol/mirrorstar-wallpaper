@@ -1,8 +1,16 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::SystemInformation::{
+    GlobalMemoryStatusEx, MEMORYSTATUSEX, OSVERSIONINFOW,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetClientRect,
@@ -13,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::audio::volume::VolumeControl;
+use crate::config::settings::VideoQuality;
 use crate::ipc::mpv_protocol::MpvIpcClient;
 use crate::wallpaper::subprocess_base::{
     SubprocessRendererBase, MPV_CONNECT_INTERVAL_MS, MPV_CONNECT_RETRIES,
@@ -143,6 +152,92 @@ fn probe_audio_track(ipc: &Arc<std::sync::Mutex<Option<MpvIpcClient>>>) -> Probe
     }
 }
 
+/// 轮询 mpv `video-params`，返回 `(gamma, primaries)`。
+///
+/// `file-loaded` 触发时 `video-params/gamma` 可能仍为空（实测约 0.5s 后才可用），
+/// 因此轮询而不是查询一次；超时或始终为 `auto`/空值时返回 `None`，调用方保持
+/// 启动默认滤镜，避免把未知色彩空间误判为 SDR。
+fn poll_video_color_params(ipc: &Arc<Mutex<Option<MpvIpcClient>>>) -> Option<(String, String)> {
+    const COLOR_PROBE_TIMEOUT_MS: u64 = 2000;
+    const COLOR_PROBE_POLL_MS: u64 = 100;
+    const PROPERTY_TIMEOUT_MS: u64 = 300;
+
+    let start = Instant::now();
+    loop {
+        let (gamma, primaries) = {
+            let mut guard = ipc.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_mut() {
+                Some(client) => {
+                    let params = client
+                        .get_property_with_timeout(
+                            "video-params",
+                            Duration::from_millis(PROPERTY_TIMEOUT_MS),
+                        )
+                        .ok();
+                    let read = |key: &str| {
+                        params
+                            .as_ref()
+                            .and_then(|v| v.get(key))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    };
+                    (read("gamma"), read("primaries"))
+                }
+                None => (None, None),
+            }
+        };
+
+        if let Some(gamma) = gamma {
+            let normalized = gamma.trim().to_ascii_lowercase();
+            if !normalized.is_empty() && normalized != "auto" && normalized != "unknown" {
+                return Some((gamma, primaries.unwrap_or_default()));
+            }
+        }
+
+        if start.elapsed().as_millis() >= COLOR_PROBE_TIMEOUT_MS as u128 {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(COLOR_PROBE_POLL_MS));
+    }
+}
+
+/// 查询当前 mpv 的亮度/色度缩放滤镜，用于避免重复下发相同值触发重建。
+fn read_scaler_filters(ipc: &Arc<Mutex<Option<MpvIpcClient>>>) -> (Option<String>, Option<String>) {
+    let mut guard = ipc.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some(client) => {
+            let mut read = |name: &str| {
+                client
+                    .get_property_with_timeout(name, Duration::from_millis(300))
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+            };
+            (read("scale"), read("cscale"))
+        }
+        None => (None, None),
+    }
+}
+
+/// 通过 IPC 应用亮度/色度缩放滤镜；失败仅告警，不阻塞播放。
+fn apply_scaler_filters(ipc: &Arc<Mutex<Option<MpvIpcClient>>>, scale: &str, cscale: &str) -> bool {
+    let mut guard = ipc.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some(client) => {
+            let mut ok = true;
+            if let Err(e) = client.set_property("scale", scale) {
+                tracing::warn!(error = %e, scale, "应用亮度缩放滤镜失败");
+                ok = false;
+            }
+            if let Err(e) = client.set_property("cscale", cscale) {
+                tracing::warn!(error = %e, cscale, "应用色度缩放滤镜失败");
+                ok = false;
+            }
+            ok
+        }
+        None => false,
+    }
+}
+
 /// 会话晚注册的兜底延迟：重试窗口耗尽后再等一次，覆盖 4K / 冷盘慢启动。
 const AUDIO_SESSION_LATE_RETRY_MS: u64 = 2000;
 
@@ -228,114 +323,59 @@ fn apply_initial_audio(
     volume_ok
 }
 
-/// 计算视频解码队列上限：单帧字节 = 宽×高×1.5（YUV420 8bit）。
-/// 仅当单帧超 16MB（4K 以上）时才需要放大队列，否则保持 16MB 内存优先默认。
-fn vd_queue_max_bytes(video_w: u64, video_h: u64) -> u64 {
-    let frame_bytes = video_w.saturating_mul(video_h).saturating_mul(3) / 2;
-    (16 * 1024 * 1024).max(frame_bytes.saturating_mul(3))
-}
-
-/// 解析 mpv `video-params/w` / `video-params/h` 属性值。
+/// 默认小队列：5 帧 / 0.2s / 192MB。
 ///
-/// mpv JSON IPC 的 `get_property` 对这两个子属性返回 JSON 数字（如 `3840`，
-/// 已用随包 mpv 实测确认）；字符串分支仅为兼容历史形态保留。
-/// 非数字/非字符串或解析失败（含非整数、负数、溢出）返回 `None`，调用方跳过队列调优。
-fn parse_dimension(value: &serde_json::Value) -> Option<u64> {
-    value
-        .as_u64()
-        .or_else(|| value.as_str()?.parse::<u64>().ok())
-}
-
-/// 视频探测结果，用于调用方决定是否需要在 video-params 未就绪时有界重试。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VideoProbeResult {
-    /// 已取得决定性结果（分辨率就绪并走完调优/保持逻辑），无需重试。
-    Done,
-    /// video-params 尚未就绪（查询 Err 或解析失败），调用方可短暂重试。
-    Retry,
-}
-
-/// v15.0（audit-edge-clarity-followups）：video-params 未就绪时，解码队列探测/调优的有界重试次数与间隔。
-/// 与既有 `AUDIO_VOLUME_RETRIES` / `AUDIO_VOLUME_RETRY_INTERVAL_MS` 保持一致节奏。
-const VIDEO_PROBE_RETRIES: u32 = 5;
-const VIDEO_PROBE_RETRY_INTERVAL_MS: u64 = 150;
-
-/// 视频尺寸探测与解码队列调优（clarity-first-upscale，Task 2）。
+/// - 5 帧：4K60 约 83ms、24fps 约 200ms 的抖动缓冲；
+/// - 0.2s：保证 24fps 也能取到约 5 帧；60fps 时由 `max-samples` 限制为 5；
+/// - 192MB：4K 10bit 5 帧约 124.5MB，留约 54% 字节余量；上限 ≠ 预分配。
 ///
-/// 在 mpv 进入播放后（与 [`probe_audio_track`] 同批调用）读取真实分辨率
-/// `video-params/w`、`video-params/h`：单帧字节（宽×高×1.5，YUV420 8bit）
-/// 超 16MB（即 4K 以上）时，将解码队列上限从启动参数默认的 16MB 放大为
-/// [`vd_queue_max_bytes`]，避免高分辨率视频因队列过小频繁丢弃/重建解码帧。
-/// 未超阈值（1080p 等）或解析失败时保持 16MB 内存优先默认，不做改动。
-///
-/// 任何失败（查询失败 / 解析失败 / set_property 失败）均仅记录日志，
-/// 不改变整体成功/失败语义、不阻塞播放。
-fn probe_video_size_and_tune_queue(
-    ipc: &Arc<std::sync::Mutex<Option<MpvIpcClient>>>,
-) -> VideoProbeResult {
-    // 单帧超 16MB（4K 以上）才需要放大队列的判定基准（与 vd_queue_max_bytes 的
-    // 16MB 内存优先下限一致）。
-    const FRAME_BYTES_THRESHOLD: u64 = 16 * 1024 * 1024;
+/// 实测 5 帧仍保持原生 `d3d11va`（GPU 8.4–8.6%）；深层队列
+///（samples=50/secs=2）会退化为 `d3d11va-copy`，GPU 约 33%，禁止。
+const VD_QUEUE_MAX_SAMPLES: u32 = 5;
+const VD_QUEUE_MAX_SECS: &str = "0.2";
+const VD_QUEUE_MAX_BYTES: u64 = 192 * 1024 * 1024;
 
-    let mut guard = ipc.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(client) = guard.as_mut() else {
-        // IPC 未连接：跳过调参（短时间不会连上，重试无意义）。
-        return VideoProbeResult::Done;
-    };
+/// 视频色彩空间探测结果：尚未探测。
+const HDR_STATE_UNKNOWN: u8 = 0;
+/// 视频色彩空间探测结果：SDR。
+const HDR_STATE_SDR: u8 = 1;
+/// 视频色彩空间探测结果：HDR（PQ / HLG）。
+const HDR_STATE_HDR: u8 = 2;
 
-    // 读取宽/高，任一查询失败或解析失败即视为 video-params 尚未就绪（可重试）。
-    let video_w = match client.get_property("video-params/w") {
-        Ok(v) => match parse_dimension(&v) {
-            Some(w) => w,
-            None => {
-                tracing::debug!(value = ?v, "video-params/w 解析失败，跳过解码队列调优");
-                return VideoProbeResult::Retry;
-            }
-        },
-        Err(e) => {
-            tracing::debug!(error = %e, "video-params/w 查询失败，跳过解码队列调优");
-            return VideoProbeResult::Retry;
-        }
-    };
-    let video_h = match client.get_property("video-params/h") {
-        Ok(v) => match parse_dimension(&v) {
-            Some(h) => h,
-            None => {
-                tracing::debug!(value = ?v, "video-params/h 解析失败，跳过解码队列调优");
-                return VideoProbeResult::Retry;
-            }
-        },
-        Err(e) => {
-            tracing::debug!(error = %e, "video-params/h 查询失败，跳过解码队列调优");
-            return VideoProbeResult::Retry;
-        }
-    };
-
-    // 单帧字节 = 宽×高×1.5（YUV420 8bit）。未超 16MB 时保持内存优先默认。
-    let frame_bytes = video_w.saturating_mul(video_h).saturating_mul(3) / 2;
-    if frame_bytes <= FRAME_BYTES_THRESHOLD {
-        tracing::debug!(
-            video_w,
-            video_h,
-            frame_bytes,
-            "分辨率未超 4K，解码队列保持 16MB 默认"
-        );
-        return VideoProbeResult::Done;
+/// 画质档位 → 原子编码。
+fn quality_to_code(quality: VideoQuality) -> u8 {
+    match quality {
+        VideoQuality::Performance => 0,
+        VideoQuality::Balanced => 1,
+        VideoQuality::Quality => 2,
     }
+}
 
-    let queue_bytes = vd_queue_max_bytes(video_w, video_h);
-    tracing::info!(
-        video_w,
-        video_h,
-        frame_bytes,
-        queue_bytes,
-        "4K 以上视频：放大解码队列上限"
-    );
-    if let Err(e) = client.set_property("vd-queue-max-bytes", &queue_bytes.to_string()) {
-        // set_property 失败仅告警，不阻塞播放。
-        tracing::warn!(error = %e, queue_bytes, "设置 vd-queue-max-bytes 失败");
+/// 原子编码 → 画质档位；未知值回退均衡。
+fn quality_from_code(code: u8) -> VideoQuality {
+    match code {
+        0 => VideoQuality::Performance,
+        2 => VideoQuality::Quality,
+        _ => VideoQuality::Balanced,
     }
-    VideoProbeResult::Done
+}
+
+/// 原子状态 → `Option<bool>`；`None` 表示尚未探测。
+fn hdr_state_to_option(state: u8) -> Option<bool> {
+    match state {
+        HDR_STATE_SDR => Some(false),
+        HDR_STATE_HDR => Some(true),
+        _ => None,
+    }
+}
+
+/// 根据 mpv `video-params/gamma` 判断是否 HDR。
+///
+/// mpv 对 HDR10/PQ 报 `pq`，对 HLG 报 `hlg`；SDR 常见 `srgb` / `bt.1886`。
+/// 未知值一律按 SDR 之外的保守路径处理（调用方保持 bicubic）。
+fn is_hdr_gamma(gamma: &str) -> bool {
+    let g = gamma.trim().to_ascii_lowercase();
+    g == "pq" || g == "hlg" || g.contains("2084") || g == "arib-std-b67"
 }
 
 /// 视频音频状态，合并为单一 Mutex 以避免嵌套锁
@@ -362,10 +402,25 @@ pub struct VideoRenderer {
     muted: bool,
     /// 当前播放速度（after_embed 与 set_speed 同步）
     speed: f32,
+    /// 画质档位（决定 mpv `--scale` / `--cscale`）
+    quality: VideoQuality,
+    /// 视频色彩空间探测结果（0=未知，1=SDR，2=HDR），供运行时画质切换复用
+    hdr_state: Arc<AtomicU8>,
+    /// 当前画质档位编码（0=Performance，1=Balanced，2=Quality），供探测线程读取最新档位
+    quality_code: Arc<AtomicU8>,
+    /// 画质变更代际：探测线程应用滤镜前校验，避免覆盖用户刚做的切换
+    quality_generation: Arc<AtomicU64>,
     /// 音量控制器（缓存 COM 接口），测试中可为 None
     volume_control: Option<Arc<Mutex<VolumeControl>>>,
     /// 视频宿主窗口（mpv 通过 --wid 渲染到它的子窗口；桌面嵌入操作的是宿主）
     host: Option<VideoHost>,
+    /// 运行时诊断线程停止标志（仅 MIRRORSTAR_VIDEO_DIAG 启用时使用）
+    diag_stop: Arc<AtomicBool>,
+    /// 切换瞬间掉帧探针（mpv 启动基线 → 首帧 → 首帧后 2s）
+    switch_probe: Arc<Mutex<SwitchDropProbe>>,
+    /// HDR 直通开关（实验，默认关闭）：开启时启动参数追加色彩空间提示，
+    /// 由 mpv 直接按视频色彩空间输出，不做 SDR tone mapping。
+    hdr_passthrough: bool,
 }
 
 // SAFETY: VideoRenderer 的 HWND 仅作为值存储，用于 Win32 API 调用。
@@ -620,6 +675,7 @@ impl VideoRenderer {
         volume: f32,
         muted: bool,
         speed: f32,
+        quality: VideoQuality,
     ) -> Self {
         let pipe_name = format!("mirrorstar-mpv-{}", uuid::Uuid::new_v4());
         let mpv_path = Self::find_mpv();
@@ -631,8 +687,15 @@ impl VideoRenderer {
             volume,
             muted,
             speed,
+            quality,
+            hdr_state: Arc::new(AtomicU8::new(HDR_STATE_UNKNOWN)),
+            quality_code: Arc::new(AtomicU8::new(quality_to_code(quality))),
+            quality_generation: Arc::new(AtomicU64::new(0)),
             volume_control,
             host: None,
+            diag_stop: Arc::new(AtomicBool::new(false)),
+            switch_probe: Arc::new(Mutex::new(SwitchDropProbe::default())),
+            hdr_passthrough: false,
         }
     }
 
@@ -662,6 +725,15 @@ impl VideoRenderer {
     }
 
     /// 构建 mpv 启动参数
+    /// 当前实际生效的 HDR peak 开关：直通时强制 `no`，否则按画质档。
+    fn effective_hdr_compute_peak(&self) -> &'static str {
+        if self.hdr_passthrough {
+            "no"
+        } else {
+            self.quality.hdr_compute_peak()
+        }
+    }
+
     pub(crate) fn build_mpv_args(&self) -> Vec<String> {
         let ipc_path = format!(r"\\.\pipe\{}", self.base.pipe_name);
 
@@ -680,36 +752,48 @@ impl VideoRenderer {
         // 修复方案（mpv-idle-load-test.ps1 已验证 idle-load；宿主 + --wid 已用
         // 随包 mpv 0.41 实测：mpv 不创建任何顶层窗口，子窗口类名仍为 "mpv"）。
         //
-        // v10-A 内存优化：禁用 mpv 缓存并限制解码队列上限。
+        // v10-A 内存优化 + 循环间隙优化：启用 0.5s 有界缓存并限制解码队列上限。
         //
-        // mpv 默认启用 demuxer 缓存（约 75MB），用于支持 seek 操作时的回放缓冲。
-        // 但壁纸循环播放（--loop-file）场景下该缓存纯属浪费：
-        // - 无需 seek：视频从头到尾循环，用户不会主动跳转
-        // - 无需网络缓存：壁纸均为本地文件，不存在网络抖动
-        // - 解码队列默认无上限：高码率/长视频场景下可能积累大量解码帧占用内存
+        // v10-A 曾用 --cache=no 节省 demuxer 缓存；但实测 4K60 H.264 在循环点
+        // 存在约 15–20ms 的 seek/解码器重配间隙。启用 0.5s 缓存后实测可降到
+        // 约 13–14ms（2026-12，1080p165Hz、4K60/41Mbps），mpv 工作集约 +19MB。
+        // 默认 cache=yes 反而波动更大（14–21ms）且内存更高，故使用 0.5s 上限。
+        // 双缓冲可进一步接近零，但资源 2×，明确不在本方案内。
         //
-        // 通过以下 5 个参数限制内存占用（节省约 75MB demuxer 缓存 + 解码队列上限）：
-        // - --cache=no：禁用 demuxer 缓存（壁纸循环播放，无需 seek 缓存，节省 ~75MB）
-        // - --vd-queue-max-bytes=16777216：视频解码队列上限 16MB（默认无限制）
+        // 缓存、队列与后退缓冲限流：
+        // - --cache=yes：启用 demuxer 缓存，降低循环点 seek 间隙
+        // - --cache-secs=0.5：限制时间维度缓存为 0.5s，避免默认缓存内存偏高
+        // - --vd-queue-enable=yes + 5 帧/0.2s 小队列：吸收解码/调度抖动；
+        //   5 帧仍保持原生 d3d11va，实测 GPU 与关闭队列一致（8.4–8.6%）
+        // - --vd-queue-max-bytes=192MB：4K 10bit 5 帧约 124.5MB，留足余量；
+        //   该值是上限而非预分配，深层队列（samples=50/secs=2）会触发
+        //   d3d11va-copy 使 GPU 升到约 33%，必须避免
         // - --ad-queue-max-bytes=4194304：音频解码队列上限 4MB（默认无限制）
         // - --demuxer-max-back-bytes=0：禁用后退缓冲（默认 30MB）
-        // - --cache-secs=0：禁用时间维度缓存（默认 1s）
+        // - --demuxer-readahead-secs=0.5：配合 0.5s 缓存，压缩前向预读窗口
         //
         // 注意：勿添加 --demuxer-max-bytes=0！该参数将解复用器缓冲上限清零，
         // 导致 demuxer 无法缓冲任何数据包（日志："Too many packets in the demuxer
         // packet queues: 0 packets"），mpv 立即 video EOF + "No media data to loop"
         // 退出（0.2s），已嵌入壁纸层的空窗口被销毁 → 桌面黑屏 + 设置失败。
+        let (base_scale, base_cscale) = self.quality.filters_for(None);
+        // HDR 直通时关闭逐帧峰值计算（直通不做 tone mapping 峰值统计）。
+        let hdr_peak = self.effective_hdr_compute_peak();
         let mut args = vec![
             "--idle=yes".to_string(),
             "--no-input-default-bindings".to_string(),
             "--loop-file".to_string(),
             "--hwdec=auto".to_string(),
             "--vo=gpu".to_string(),
-            // clarity-first-upscale（Task 2）：基础升采样滤镜（lanczos sharp 变体）。
-            // 壁纸视频（常见 1080p）放大到 4K 屏时使用高质量升采样，边缘更锐利。
-            // 该参数作为 --scale 全局默认；Fill/Fit/Stretch 的适配行为仍由下方
-            // panscan/keepaspect 控制，互不冲突。
-            "--scale=ewa_lanczossharp".to_string(),
+            // 画质档位：亮度/色度缩放滤镜按 GPU 成本分档。
+            // 性能/均衡先以 bicubic 启动，播放后探测到 SDR 再切 spline36；
+            // HDR 保持 bicubic。画质档固定 ewa_lanczossharp。
+            format!("--scale={base_scale}"),
+            format!("--cscale={base_cscale}"),
+            // HDR peak 三档映射：性能/均衡关闭（省 GPU），画质保留逐帧峰值（auto）。
+            // 仅影响 HDR 视频 + SDR 输出路径；SDR 视频不受该参数影响。
+            // --tone-mapping 仍使用 mpv 默认 auto，不传 clip。
+            format!("--hdr-compute-peak={}", hdr_peak),
             "--input-vo-keyboard=no".to_string(),
             // 根因：mpv 的 --window-dragging 默认为 yes，允许在视频区域按住鼠标拖动窗口。
             // 纯净壁纸模式下 mpv 临时覆盖窗在退出等待期间仍处于置顶状态，此时用户拖动
@@ -746,13 +830,17 @@ impl VideoRenderer {
             // 回退路径的防御，避免回退时出现顶层窗口闪现。
             "--geometry=+32000+32000".to_string(),
             format!("--input-ipc-server={}", ipc_path),
-            // v10-A：缓存与解码队列限制（详见函数开头注释）
-            "--cache=no".to_string(),
-            "--vd-queue-max-bytes=16777216".to_string(),
+            // v10-A 内存限流 + 循环间隙优化（详见函数开头注释）
+            "--cache=yes".to_string(),
+            // 默认小队列（详见 VD_QUEUE_* 注释）：5 帧 / 0.2s / 192MB。
+            "--vd-queue-enable=yes".to_string(),
+            format!("--vd-queue-max-samples={VD_QUEUE_MAX_SAMPLES}"),
+            format!("--vd-queue-max-secs={VD_QUEUE_MAX_SECS}"),
+            format!("--vd-queue-max-bytes={VD_QUEUE_MAX_BYTES}"),
             "--ad-queue-max-bytes=4194304".to_string(),
-            // v11.0：demuxer 后退缓冲清零 + 禁用时间维度缓存（见注释，勿加 --demuxer-max-bytes=0）
+            // v11.0：demuxer 后退缓冲清零；前向缓存由 --cache=yes + 0.5s 上限启用
             "--demuxer-max-back-bytes=0".to_string(),
-            "--cache-secs=0".to_string(),
+            "--cache-secs=0.5".to_string(),
             // Task 4：在 v10/v11 基础上进一步限流以降低内存占用。
             // - --vd-lavc-threads=4：限制视频解码线程数。mpv 默认 0=按 CPU 核数自动
             //   上探（最多 16）。帧级多线程解码会为每条线程保留参考帧缓冲（1080p
@@ -761,11 +849,9 @@ impl VideoRenderer {
             //   上限。注：hwdec=auto 走硬件解码时该参数不参与软解线程创建，仅在回退
             //   软解时生效，无副作用、不影响画质。
             "--vd-lavc-threads=4".to_string(),
-            // - --demuxer-readahead-secs=0.5：将 demuxer 前向预读时间窗由默认 1s 减半。
-            //   --cache=no 下虽无 stream 缓存层，但 demuxer 仍按本参数预读数据包进入
-            //   其包队列（同 v10-A 注释所述 demuxer packet queues），降低该值可直接
-            //   压缩该队列内存。壁纸为本地文件、循环播放，0.5s 预读对本地磁盘绰绰有余，
-            //   不会造成播放卡顿或循环间隙。
+            // - --demuxer-readahead-secs=0.5：配合 0.5s 缓存，压缩前向预读窗口。
+            //   实测 0.5s 缓存的循环间隙优于默认缓存，且内存更低；壁纸为本地文件，
+            //   0.5s 预读足够。
             "--demuxer-readahead-secs=0.5".to_string(),
             // 根因 D：--d3d11-flip=no 强制 bitblt-model presentation。
             // mpv 默认使用 flip-model presentation，窗口被 SetParent 嵌入 WorkerW 壁纸层后，
@@ -777,6 +863,13 @@ impl VideoRenderer {
             //   嵌入后 swapchain 重配置的失败概率，作为双保险。）
             "--d3d11-flip=no".to_string(),
         ];
+
+        // HDR 直通（实验开关）：提示 mpv 按视频源色彩空间输出，避免 SDR tone mapping。
+        // 保持 --vo=gpu / --d3d11-flip=no 不变，也不传 --tone-mapping（仍为默认 auto）。
+        if self.hdr_passthrough {
+            args.push("--target-colorspace-hint=yes".to_string());
+            args.push("--target-colorspace-hint-mode=source".to_string());
+        }
 
         // v5.2 诊断：添加 mpv 日志文件，用于诊断"mpv 嵌入后崩溃"问题。
         // 日志写入数据根/logs/mpv-<pipe_suffix>.log
@@ -834,6 +927,161 @@ impl VideoRenderer {
 
         args
     }
+    /// 停止运行时诊断线程（幂等）。诊断线程持有旧 stop 标志，不会被后续 start 复活。
+    fn stop_diagnostics(&mut self) {
+        self.diag_stop.store(true, Ordering::Relaxed);
+    }
+
+    /// 启动运行时诊断线程。
+    ///
+    /// - 默认 `Anomaly`：只记录异常；正常播放不写日志；
+    /// - `MIRRORSTAR_VIDEO_DIAG=1`：每 30s 输出完整快照；
+    /// - `MIRRORSTAR_VIDEO_DIAG=0`：关闭。
+    fn start_diagnostics(&mut self) {
+        let mode = video_diag_mode();
+        if mode == VideoDiagMode::Off {
+            return;
+        }
+        // 先停旧线程（设置旧 flag），再换新 flag，避免快速重建时旧线程被复活的竞态。
+        self.stop_diagnostics();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.diag_stop = stop.clone();
+        let ipc = self.ipc.clone();
+        let file = self.file_path.clone();
+        let pid = self.base.process_pid();
+        let mut context = VideoDiagContext::collect(&file, pid);
+        context.hdr_passthrough = self.hdr_passthrough;
+        let thread_name = format!("video-diag-{}", pid.unwrap_or(0));
+        let spawn = std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let mut tracker = VideoDiagTracker::default();
+                let mut context_logged = false;
+                let mut first = true;
+                loop {
+                    let delay = if first {
+                        VIDEO_DIAG_FIRST_DELAY
+                    } else {
+                        VIDEO_DIAG_INTERVAL
+                    };
+                    first = false;
+                    let mut waited = Duration::ZERO;
+                    while waited < delay {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let step = Duration::from_millis(250).min(delay - waited);
+                        std::thread::sleep(step);
+                        waited += step;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let Some(diag) = query_video_diagnostics(&ipc, &stop) else {
+                        return;
+                    };
+                    let kinds = tracker.observe(&diag);
+                    match mode {
+                        VideoDiagMode::Verbose => {
+                            if !context_logged {
+                                context.log_context(&diag);
+                                context_logged = true;
+                            }
+                            tracing::info!(
+                                target: "mirrorstar::video_diag",
+                                event = "snapshot",
+                                context_id = %context.context_id,
+                                file = %context.file,
+                                pid = ?pid,
+                                time_pos = ?diag.time_pos,
+                                width = ?diag.width,
+                                height = ?diag.height,
+                                paused = ?diag.paused,
+                                idle_active = ?diag.idle_active,
+                                eof_reached = ?diag.eof_reached,
+                                frame_drop_count = ?diag.frame_drop_count,
+                                decoder_frame_drop_count = ?diag.decoder_frame_drop_count,
+                                vo_delayed_frame_count = ?diag.vo_delayed_frame_count,
+                                hwdec_current = ?diag.hwdec_current,
+                                video_format = ?diag.video_format,
+                                video_sync = ?diag.video_sync,
+                                hdr_gamma = ?diag.hdr_gamma,
+                                hdr_primaries = ?diag.hdr_primaries,
+                                hdr_pixelformat = ?diag.hdr_pixelformat,
+                                hdr_sig_peak = ?diag.hdr_sig_peak,
+                                hdr_compute_peak = ?diag.hdr_compute_peak,
+                                tone_mapping = ?diag.tone_mapping,
+                                target_colorspace_hint = ?diag.target_colorspace_hint,
+                                hdr_passthrough = context.hdr_passthrough,
+                                container_fps = ?diag.container_fps,
+                                display_fps = ?diag.display_fps,
+                                estimated_vf_fps = ?diag.estimated_vf_fps,
+                                cadence = diag.cadence(),
+                                hint = %diag.hint(),
+                                "视频运行时诊断"
+                            );
+                        }
+                        VideoDiagMode::Anomaly => {
+                            if kinds.is_empty() {
+                                continue;
+                            }
+                            if !context_logged {
+                                context.log_context(&diag);
+                                context_logged = true;
+                            }
+                            let now = Instant::now();
+                            let to_log: Vec<AnomalyKind> = kinds
+                                .into_iter()
+                                .filter(|kind| tracker.should_log(*kind, now))
+                                .collect();
+                            if to_log.is_empty() {
+                                continue;
+                            }
+                            tracker.mark_logged(&to_log, now);
+                            let labels = to_log
+                                .iter()
+                                .map(|kind| kind.label())
+                                .collect::<Vec<_>>()
+                                .join("+");
+                            let (delta_decoder, delta_vo) = tracker.baseline_deltas(&diag);
+                            tracing::warn!(
+                                target: "mirrorstar::video_diag",
+                                event = "anomaly",
+                                context_id = %context.context_id,
+                                kinds = %labels,
+                                file = %context.file,
+                                pid = ?pid,
+                                hwdec_current = ?diag.hwdec_current,
+                                hdr_gamma = ?diag.hdr_gamma,
+                                hdr_primaries = ?diag.hdr_primaries,
+                                hdr_pixelformat = ?diag.hdr_pixelformat,
+                                hdr_sig_peak = ?diag.hdr_sig_peak,
+                                hdr_compute_peak = ?diag.hdr_compute_peak,
+                                tone_mapping = ?diag.tone_mapping,
+                                target_colorspace_hint = ?diag.target_colorspace_hint,
+                                hdr_passthrough = context.hdr_passthrough,
+                                container_fps = ?diag.container_fps,
+                                display_fps = ?diag.display_fps,
+                                estimated_vf_fps = ?diag.estimated_vf_fps,
+                                frame_drop_count = ?diag.frame_drop_count,
+                                decoder_frame_drop_count = ?diag.decoder_frame_drop_count,
+                                vo_delayed_frame_count = ?diag.vo_delayed_frame_count,
+                                delta_decoder_drops = ?delta_decoder,
+                                delta_vo_drops = ?delta_vo,
+                                cadence = diag.cadence(),
+                                hint = %diag.hint(),
+                                "视频运行时异常"
+                            );
+                        }
+                        VideoDiagMode::Off => return,
+                    }
+                }
+            });
+        if let Err(e) = spawn {
+            tracing::warn!(error = %e, "启动视频诊断线程失败，已跳过运行时诊断");
+        }
+    }
+
     /// 诊断：查询 mpv 播放状态（供全链路运行时诊断测试使用）
     ///
     /// 通过 IPC 查询多个属性（`idle-active` / `time-pos` / `eof-reached` /
@@ -861,6 +1109,11 @@ impl VideoRenderer {
             "width",
             "height",
             "video-format",
+            "scale",
+            "cscale",
+            "hdr-compute-peak",
+            "video-params/gamma",
+            "target-colorspace-hint",
         ] {
             match ipc.get_property(prop) {
                 Ok(v) => {
@@ -958,6 +1211,664 @@ const STALL_EPSILON_SECS: f64 = 0.001;
 /// 超时即该属性解析失败 ⇒ 探针返回 `None` ⇒ 本轮不判定停滞（宁可漏判不误判）。
 const PROBE_PROPERTY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// 视频运行时诊断开关环境变量：`MIRRORSTAR_VIDEO_DIAG=1|true|yes|on`。
+const VIDEO_DIAG_ENV: &str = "MIRRORSTAR_VIDEO_DIAG";
+/// 首次诊断延迟：等待首帧/解码器稳定，避免把启动阶段的瞬态丢弃当成持续问题。
+const VIDEO_DIAG_FIRST_DELAY: Duration = Duration::from_secs(2);
+/// 诊断采样间隔。
+const VIDEO_DIAG_INTERVAL: Duration = Duration::from_secs(30);
+/// 切换探针稳定窗口：首帧后等待该时长再取一次计数，用于区分瞬态与持续丢帧。
+const VIDEO_SWITCH_PROBE_STABLE_DELAY: Duration = Duration::from_secs(2);
+/// 单属性诊断查询超时（诊断线程不持有引擎锁，但仍应尽快返回）。
+const VIDEO_DIAG_PROPERTY_TIMEOUT: Duration = Duration::from_millis(300);
+/// 诊断属性集合：覆盖解码、呈现、帧率与硬件解码状态。
+const VIDEO_DIAG_PROPERTIES: [&str; 22] = [
+    "time-pos",
+    "pause",
+    "idle-active",
+    "eof-reached",
+    "width",
+    "height",
+    "container-fps",
+    "display-fps",
+    "estimated-vf-fps",
+    "frame-drop-count",
+    "decoder-frame-drop-count",
+    "vo-delayed-frame-count",
+    "hwdec-current",
+    "video-format",
+    "video-sync",
+    "video-bitrate",
+    "video-codec",
+    "audio-codec",
+    // HDR 诊断：video-params 提供 gamma/primaries/pixelformat/sig-peak；
+    // 其余三项为当前 peak / tone mapping / 直通提示的实际取值。
+    "video-params",
+    "hdr-compute-peak",
+    "tone-mapping",
+    "target-colorspace-hint",
+];
+/// 同类异常日志冷却时间。
+const VIDEO_DIAG_ANOMALY_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// 视频运行时诊断快照（非原子：逐属性查询，仅用于日志）。
+#[derive(Debug, Clone, Default, PartialEq)]
+struct VideoDiagnostics {
+    time_pos: Option<f64>,
+    width: Option<i64>,
+    height: Option<i64>,
+    container_fps: Option<f64>,
+    display_fps: Option<f64>,
+    estimated_vf_fps: Option<f64>,
+    frame_drop_count: Option<i64>,
+    decoder_frame_drop_count: Option<i64>,
+    vo_delayed_frame_count: Option<i64>,
+    hwdec_current: Option<String>,
+    video_format: Option<String>,
+    video_sync: Option<String>,
+    video_bitrate: Option<f64>,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+    paused: Option<bool>,
+    idle_active: Option<bool>,
+    eof_reached: Option<bool>,
+    /// HDR 视频侧元数据（`video-params` 对象内字段）。
+    hdr_gamma: Option<String>,
+    hdr_primaries: Option<String>,
+    hdr_pixelformat: Option<String>,
+    hdr_sig_peak: Option<String>,
+    /// 当前 `hdr-compute-peak` 实际取值（布尔 false 归一为 "no"）。
+    hdr_compute_peak: Option<String>,
+    /// 当前 `tone-mapping` 实际取值（字符串或布尔容错归一）。
+    tone_mapping: Option<String>,
+    /// 当前 `target-colorspace-hint` 实际取值（字符串或布尔容错归一）。
+    target_colorspace_hint: Option<String>,
+}
+
+impl VideoDiagnostics {
+    fn from_map(map: &serde_json::Map<String, serde_json::Value>) -> Self {
+        let get_f64 = |key: &str| map.get(key).and_then(|v| v.as_f64());
+        let get_i64 = |key: &str| map.get(key).and_then(|v| v.as_i64());
+        let get_bool = |key: &str| map.get(key).and_then(parse_mpv_bool);
+        let get_string = |key: &str| map.get(key).and_then(|v| v.as_str()).map(|s| s.to_string());
+        // video-params 是对象：逐字段容错读取，sig-peak 兼容下划线写法。
+        let video_params = map.get("video-params");
+        let get_param = |key: &str| {
+            video_params
+                .and_then(|params| params.get(key))
+                .and_then(value_to_string)
+        };
+        Self {
+            time_pos: get_f64("time-pos"),
+            width: get_i64("width"),
+            height: get_i64("height"),
+            container_fps: get_f64("container-fps"),
+            display_fps: get_f64("display-fps"),
+            estimated_vf_fps: get_f64("estimated-vf-fps"),
+            frame_drop_count: get_i64("frame-drop-count"),
+            decoder_frame_drop_count: get_i64("decoder-frame-drop-count"),
+            vo_delayed_frame_count: get_i64("vo-delayed-frame-count"),
+            hwdec_current: get_string("hwdec-current"),
+            video_format: get_string("video-format"),
+            video_sync: get_string("video-sync"),
+            video_bitrate: get_f64("video-bitrate"),
+            video_codec: get_string("video-codec"),
+            audio_codec: get_string("audio-codec"),
+            paused: get_bool("pause"),
+            idle_active: get_bool("idle-active"),
+            eof_reached: get_bool("eof-reached"),
+            hdr_gamma: get_param("gamma"),
+            hdr_primaries: get_param("primaries"),
+            hdr_pixelformat: get_param("pixelformat"),
+            hdr_sig_peak: video_params
+                .and_then(|params| params.get("sig-peak").or_else(|| params.get("sig_peak")))
+                .and_then(value_to_string),
+            hdr_compute_peak: map.get("hdr-compute-peak").and_then(value_to_string),
+            tone_mapping: map.get("tone-mapping").and_then(value_to_string),
+            target_colorspace_hint: map.get("target-colorspace-hint").and_then(value_to_string),
+        }
+    }
+
+    /// 帧率与刷新率的节奏分类：整数比 = 平滑，非整数 = 可能主观抖动。
+    fn cadence(&self) -> &'static str {
+        let (Some(container), Some(display)) = (self.container_fps, self.display_fps) else {
+            return "unknown";
+        };
+        if container <= 0.0 || display <= 0.0 {
+            return "unknown";
+        }
+        let ratio = display / container;
+        if (ratio - ratio.round()).abs() <= 0.02 {
+            "integer"
+        } else {
+            "non_integer"
+        }
+    }
+
+    /// 诊断提示：优先指向解码/呈现，其次才是节奏。
+    fn hint(&self) -> String {
+        let mut hints = Vec::new();
+        if self.decoder_frame_drop_count.unwrap_or(0) > 0 {
+            hints.push("decoder_starvation");
+        }
+        if self.frame_drop_count.unwrap_or(0) > 0 {
+            hints.push("vo_or_gpu");
+        }
+        if self.hwdec_current.as_deref() == Some("no") {
+            hints.push("software_decode");
+        }
+        if self.cadence() == "non_integer" {
+            hints.push("cadence");
+        }
+        if hints.is_empty() {
+            "none".to_string()
+        } else {
+            hints.join("+")
+        }
+    }
+}
+
+/// 诊断模式：默认只记录异常；`1/true/yes/on` 输出全量快照；`0/false/no/off` 关闭。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoDiagMode {
+    Off,
+    Anomaly,
+    Verbose,
+}
+
+fn video_diag_mode_from_value(value: Option<&str>) -> VideoDiagMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None => VideoDiagMode::Anomaly,
+        Some("0" | "false" | "no" | "off") => VideoDiagMode::Off,
+        Some("1" | "true" | "yes" | "on" | "verbose") => VideoDiagMode::Verbose,
+        _ => VideoDiagMode::Anomaly,
+    }
+}
+
+fn video_diag_mode() -> VideoDiagMode {
+    let value = std::env::var(VIDEO_DIAG_ENV).ok();
+    video_diag_mode_from_value(value.as_deref())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AnomalyKind {
+    DecoderStarvation,
+    VoOrGpu,
+    SoftwareDecode,
+    LowVfFps,
+    EofWhilePlaying,
+}
+
+impl AnomalyKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DecoderStarvation => "decoder_starvation",
+            Self::VoOrGpu => "vo_or_gpu",
+            Self::SoftwareDecode => "software_decode",
+            Self::LowVfFps => "low_vf_fps",
+            Self::EofWhilePlaying => "eof_while_playing",
+        }
+    }
+}
+
+/// 诊断异常判定状态：首帧后第一次采样作为基线，之后的增量才参与判定。
+#[derive(Debug, Default)]
+struct VideoDiagTracker {
+    baseline: Option<VideoDiagnostics>,
+    previous: Option<VideoDiagnostics>,
+    decoder_streak: u8,
+    vo_streak: u8,
+    software_streak: u8,
+    low_vf_streak: u8,
+    eof_streak: u8,
+    software_logged: bool,
+    eof_logged: bool,
+    last_logged: HashMap<AnomalyKind, Instant>,
+}
+
+impl VideoDiagTracker {
+    /// 返回当前连续异常；基线样本不返回异常（吸收切换瞬间的丢帧）。
+    fn observe(&mut self, current: &VideoDiagnostics) -> Vec<AnomalyKind> {
+        if self.baseline.is_none() {
+            self.baseline = Some(current.clone());
+            self.previous = Some(current.clone());
+            // 软解/播放中 EOF 是状态而非增量：基线样本即开始计连续次数。
+            if current.hwdec_current.as_deref() == Some("no") {
+                self.software_streak = 1;
+            }
+            if current.eof_reached == Some(true) && current.idle_active == Some(false) {
+                self.eof_streak = 1;
+            }
+            return Vec::new();
+        }
+        let previous = self
+            .previous
+            .replace(current.clone())
+            .unwrap_or_else(|| current.clone());
+
+        let decoder_active = positive_delta(
+            current.decoder_frame_drop_count,
+            previous.decoder_frame_drop_count,
+        );
+        let vo_active = positive_delta(current.frame_drop_count, previous.frame_drop_count);
+        let software_active = current.hwdec_current.as_deref() == Some("no");
+        let low_vf_active = match (current.estimated_vf_fps, current.container_fps) {
+            (Some(vf), Some(container)) if container > 0.0 => vf < container * 0.9,
+            _ => false,
+        };
+        let eof_active = current.eof_reached == Some(true) && current.idle_active == Some(false);
+
+        bump_streak(&mut self.decoder_streak, decoder_active);
+        bump_streak(&mut self.vo_streak, vo_active);
+        bump_streak(&mut self.software_streak, software_active);
+        bump_streak(&mut self.low_vf_streak, low_vf_active);
+        bump_streak(&mut self.eof_streak, eof_active);
+
+        let mut kinds = Vec::new();
+        if self.decoder_streak >= 2 {
+            kinds.push(AnomalyKind::DecoderStarvation);
+        }
+        if self.vo_streak >= 2 {
+            kinds.push(AnomalyKind::VoOrGpu);
+        }
+        if self.software_streak >= 2 && !self.software_logged {
+            kinds.push(AnomalyKind::SoftwareDecode);
+        }
+        if self.low_vf_streak >= 2 {
+            kinds.push(AnomalyKind::LowVfFps);
+        }
+        if self.eof_streak >= 2 && !self.eof_logged {
+            kinds.push(AnomalyKind::EofWhilePlaying);
+        }
+        kinds
+    }
+
+    fn should_log(&self, kind: AnomalyKind, now: Instant) -> bool {
+        self.last_logged
+            .get(&kind)
+            .map(|last| now.duration_since(*last) >= VIDEO_DIAG_ANOMALY_COOLDOWN)
+            .unwrap_or(true)
+    }
+
+    fn mark_logged(&mut self, kinds: &[AnomalyKind], now: Instant) {
+        for kind in kinds {
+            self.last_logged.insert(*kind, now);
+            match kind {
+                AnomalyKind::SoftwareDecode => self.software_logged = true,
+                AnomalyKind::EofWhilePlaying => self.eof_logged = true,
+                _ => {}
+            }
+        }
+    }
+
+    /// 相对首帧基线的累计增量（用于异常日志）。
+    fn baseline_deltas(&self, current: &VideoDiagnostics) -> (Option<i64>, Option<i64>) {
+        let Some(baseline) = &self.baseline else {
+            return (None, None);
+        };
+        let delta = |curr: Option<i64>, base: Option<i64>| match (curr, base) {
+            (Some(c), Some(b)) => Some(c - b),
+            _ => None,
+        };
+        (
+            delta(
+                current.decoder_frame_drop_count,
+                baseline.decoder_frame_drop_count,
+            ),
+            delta(current.frame_drop_count, baseline.frame_drop_count),
+        )
+    }
+}
+
+fn positive_delta(current: Option<i64>, previous: Option<i64>) -> bool {
+    matches!((current, previous), (Some(c), Some(p)) if c > p)
+}
+
+fn bump_streak(streak: &mut u8, active: bool) {
+    *streak = if active { streak.saturating_add(1) } else { 0 };
+}
+
+/// 视频丢帧计数快照（只含三个计数器，用于切换瞬态诊断）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DropCounts {
+    frame_drops: Option<i64>,
+    decoder_drops: Option<i64>,
+    vo_delayed: Option<i64>,
+}
+
+impl DropCounts {
+    /// 相对 `previous` 是否有任一计数器增长（缺失值不参与判定）。
+    fn grew_from(&self, previous: &Self) -> bool {
+        let grew = |curr: Option<i64>, prev: Option<i64>| matches!((curr, prev), (Some(c), Some(p)) if c > p);
+        grew(self.frame_drops, previous.frame_drops)
+            || grew(self.decoder_drops, previous.decoder_drops)
+            || grew(self.vo_delayed, previous.vo_delayed)
+    }
+}
+
+/// 单次视频启动/切换的掉帧探针状态。
+#[derive(Debug, Default)]
+struct SwitchDropProbe {
+    /// loadfile 前的 mpv 计数器（新进程通常为 0）。
+    baseline: DropCounts,
+    /// 首帧就绪时的计数与时间戳。
+    first_frame: Option<DropCounts>,
+    first_frame_at: Option<Instant>,
+}
+
+/// 切换掉帧分类：稳定窗口仍在增长 = 持续；仅首帧阶段增长 = 瞬态。
+fn classify_switch_drops(
+    baseline: &DropCounts,
+    first_frame: &DropCounts,
+    stable: &DropCounts,
+) -> &'static str {
+    if stable.grew_from(first_frame) {
+        "sustained"
+    } else if first_frame.grew_from(baseline) {
+        "transient"
+    } else {
+        "none"
+    }
+}
+
+/// 查询三个丢帧计数器（逐属性短暂持锁，单属性 300ms 超时）。
+fn query_drop_counts(ipc: &Arc<Mutex<Option<MpvIpcClient>>>) -> DropCounts {
+    let mut counts = DropCounts::default();
+    for (prop, slot) in [
+        ("frame-drop-count", &mut counts.frame_drops),
+        ("decoder-frame-drop-count", &mut counts.decoder_drops),
+        ("vo-delayed-frame-count", &mut counts.vo_delayed),
+    ] {
+        let mut guard = ipc.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(client) = guard.as_mut() else {
+            continue;
+        };
+        if let Ok(value) = client.get_property_with_timeout(prop, VIDEO_DIAG_PROPERTY_TIMEOUT) {
+            *slot = value.as_i64();
+        }
+    }
+    counts
+}
+
+/// 一次性系统/显示器/文件上下文；异常首次出现时才写日志。
+#[derive(Debug, Clone)]
+struct VideoDiagContext {
+    context_id: String,
+    os: String,
+    cpu: String,
+    logical_cores: usize,
+    ram_gb: u64,
+    gpu: String,
+    displays: String,
+    file: String,
+    /// 应用侧 HDR 直通开关状态（由 `start_diagnostics` collect 后从渲染器写入）。
+    hdr_passthrough: bool,
+}
+
+impl VideoDiagContext {
+    fn collect(file: &str, pid: Option<u32>) -> Self {
+        let file_name = Path::new(file)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| file.to_string());
+        let displays = crate::desktop::enumerate_displays()
+            .iter()
+            .map(|d| format!("{}x{}@{}dpi", d.width, d.height, d.dpi))
+            .collect::<Vec<_>>()
+            .join(";");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self {
+            context_id: format!("video-{}-{}", pid.unwrap_or(0), timestamp),
+            os: os_version_string(),
+            cpu: std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "unknown".to_string()),
+            logical_cores: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(0),
+            ram_gb: total_ram_gb(),
+            gpu: gpu_adapter_name(),
+            displays,
+            file: file_name,
+            // 由调用方按渲染器当前开关写入，避免 collect 额外依赖渲染器实例。
+            hdr_passthrough: false,
+        }
+    }
+
+    fn log_context(&self, first: &VideoDiagnostics) {
+        tracing::info!(
+            target: "mirrorstar::video_diag",
+            event = "diagnostic_context",
+            context_id = %self.context_id,
+            os = %self.os,
+            cpu = %self.cpu,
+            logical_cores = self.logical_cores,
+            ram_gb = self.ram_gb,
+            gpu = %self.gpu,
+            displays = %self.displays,
+            file = %self.file,
+            app_version = env!("CARGO_PKG_VERSION"),
+            debug = cfg!(debug_assertions),
+            width = ?first.width,
+            height = ?first.height,
+            container_fps = ?first.container_fps,
+            display_fps = ?first.display_fps,
+            video_codec = ?first.video_codec,
+            video_format = ?first.video_format,
+            video_bitrate_kbps = ?first.video_bitrate.map(|b| b / 1000.0),
+            audio_codec = ?first.audio_codec,
+            hwdec = ?first.hwdec_current,
+            video_sync = ?first.video_sync,
+            hdr_gamma = ?first.hdr_gamma,
+            hdr_primaries = ?first.hdr_primaries,
+            hdr_pixelformat = ?first.hdr_pixelformat,
+            hdr_sig_peak = ?first.hdr_sig_peak,
+            hdr_compute_peak = ?first.hdr_compute_peak,
+            tone_mapping = ?first.tone_mapping,
+            target_colorspace_hint = ?first.target_colorspace_hint,
+            hdr_passthrough = self.hdr_passthrough,
+            scale = "ewa_lanczossharp",
+            cache = "yes",
+            cache_secs = 0.5,
+            readahead_secs = 0.5,
+            vd_queue_max = "16MB",
+            ad_queue_max = "4MB",
+            soft_decode_threads = 4,
+            "视频诊断上下文"
+        );
+    }
+}
+
+/// 获取真实 OS 版本。
+///
+/// `GetVersionExW` 受应用兼容性清单影响，未声明 supportedOS 时会返回兼容值
+/// （如 6.2 build 9200）；改用 ntdll 的 `RtlGetVersion` 绕过兼容层，再从注册表
+/// 补充 DisplayVersion/UBR，输出形如 `Windows 10 22H2 build 19045.6466`。
+fn os_version_string() -> String {
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    if !rtl_get_version(&mut info) {
+        return "unknown".to_string();
+    }
+    let name = if info.dwBuildNumber >= 22000 {
+        "Windows 11"
+    } else {
+        "Windows 10"
+    };
+    let (display_version, ubr) = windows_version_details();
+    let build = match ubr {
+        Some(ubr) => format!("{}.{}", info.dwBuildNumber, ubr),
+        None => info.dwBuildNumber.to_string(),
+    };
+    match display_version {
+        Some(display_version) if !display_version.is_empty() => {
+            format!("{} {} build {}", name, display_version, build)
+        }
+        _ => format!(
+            "{} {}.{} build {}",
+            name, info.dwMajorVersion, info.dwMinorVersion, build
+        ),
+    }
+}
+
+/// 通过 ntdll!RtlGetVersion 读取真实内核版本（不受兼容性清单影响）。
+fn rtl_get_version(info: &mut OSVERSIONINFOW) -> bool {
+    type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
+    unsafe {
+        let Ok(ntdll) = GetModuleHandleW(windows::core::w!("ntdll.dll")) else {
+            return false;
+        };
+        let Some(proc) = GetProcAddress(ntdll, windows::core::s!("RtlGetVersion")) else {
+            return false;
+        };
+        let rtl_get_version: RtlGetVersionFn = std::mem::transmute(proc);
+        rtl_get_version(info) == 0
+    }
+}
+
+/// 注册表补充功能更新名与补丁号；失败时返回 None，不影响主版本输出。
+fn windows_version_details() -> (Option<String>, Option<u32>) {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+    else {
+        return (None, None);
+    };
+    let display_version = key.get_value::<String, _>("DisplayVersion").ok();
+    let ubr = key.get_value::<u32, _>("UBR").ok();
+    (display_version, ubr)
+}
+
+fn total_ram_gb() -> u64 {
+    unsafe {
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if GlobalMemoryStatusEx(&mut status).is_ok() {
+            status.ullTotalPhys / (1024 * 1024 * 1024)
+        } else {
+            0
+        }
+    }
+}
+
+fn gpu_adapter_name() -> String {
+    unsafe {
+        for index in 0..8 {
+            let mut device = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(PCWSTR::null(), index, &mut device, 0).as_bool() {
+                break;
+            }
+            let name = String::from_utf16_lossy(&device.DeviceString)
+                .trim_matches('\0')
+                .trim()
+                .to_string();
+            if !name.is_empty() && !name.contains("Microsoft Basic") {
+                return name;
+            }
+        }
+        "unknown".to_string()
+    }
+}
+
+/// 逐属性查询诊断快照；每次查询只短暂持有 IPC 锁，避免阻塞 pause/terminate。
+fn query_video_diagnostics(
+    ipc: &Arc<Mutex<Option<MpvIpcClient>>>,
+    stop: &AtomicBool,
+) -> Option<VideoDiagnostics> {
+    let mut map = serde_json::Map::new();
+    for prop in VIDEO_DIAG_PROPERTIES {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut guard = ipc.lock().unwrap_or_else(|e| e.into_inner());
+        let client = guard.as_mut()?;
+        match client.get_property_with_timeout(prop, VIDEO_DIAG_PROPERTY_TIMEOUT) {
+            Ok(v) => {
+                map.insert(prop.to_string(), v);
+            }
+            Err(e) => {
+                map.insert(
+                    prop.to_string(),
+                    serde_json::json!({ "error": e.to_string() }),
+                );
+            }
+        }
+    }
+    Some(VideoDiagnostics::from_map(&map))
+}
+
+/// 关闭视频解码队列（copy 模式降级用）。
+fn disable_video_queue(ipc: &Arc<Mutex<Option<MpvIpcClient>>>) {
+    let mut guard = ipc.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = guard.as_mut() {
+        if let Err(e) = client.set_property("vd-queue-enable", "no") {
+            tracing::warn!(error = %e, "关闭视频解码队列失败");
+        }
+    }
+}
+
+/// 判断 hwdec 取值是否为 copy 模式（如 `d3d11va-copy`）。
+fn is_copy_hwdec(value: &str) -> bool {
+    value.contains("-copy")
+}
+
+/// 视频加载后一次性检查 `hwdec-current`：copy 模式关闭解码队列并告警一次。
+///
+/// 仅在内容感知探测线程（`after_embed` 后无条件启动，不依赖诊断开关）开头调用，
+/// 不新增常驻线程。在约 1s 预算内短轮询，拿到具体的硬解器取值后判定；`no` /
+/// `auto*`（软解或尚未确定）继续轮询，超预算静默返回（不改变队列）。
+fn check_copy_hwdec_once(ipc: &Arc<Mutex<Option<MpvIpcClient>>>) {
+    const GUARD_BUDGET: Duration = Duration::from_secs(1);
+    const GUARD_POLL: Duration = Duration::from_millis(100);
+    const PROPERTY_TIMEOUT: Duration = Duration::from_millis(200);
+
+    let start = Instant::now();
+    loop {
+        let hwdec = {
+            let mut guard = ipc.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_mut() {
+                Some(client) => client
+                    .get_property_with_timeout("hwdec-current", PROPERTY_TIMEOUT)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string)),
+                // IPC 未连接：无法检查，静默返回
+                None => return,
+            }
+        };
+        if let Some(hwdec) = hwdec {
+            let normalized = hwdec.trim().to_ascii_lowercase();
+            // `no`（软解）/ `auto*`（尚未确定）不代表最终硬解器，继续在预算内轮询。
+            let pending =
+                normalized.is_empty() || normalized == "no" || normalized.starts_with("auto");
+            if !pending {
+                if is_copy_hwdec(&normalized) {
+                    tracing::warn!(
+                        target: "mirrorstar::video_diag",
+                        hwdec = %normalized,
+                        "硬件解码为 copy 模式，关闭视频解码队列以避免额外 GPU 拷贝"
+                    );
+                    disable_video_queue(ipc);
+                }
+                return;
+            }
+        }
+        if start.elapsed() >= GUARD_BUDGET {
+            return;
+        }
+        std::thread::sleep(GUARD_POLL);
+    }
+}
+
 /// 解析 mpv 布尔类属性值（严格版，供存活探针使用）。
 ///
 /// 兼容 mpv JSON IPC 的布尔形式与历史/测试用字符串（`"yes"` / `"no"`，与
@@ -974,6 +1885,17 @@ fn parse_mpv_bool(value: &serde_json::Value) -> Option<bool> {
             _ => None,
         },
     }
+}
+
+/// 把 mpv 属性值容错转成诊断用字符串（字符串 / 数值 / 布尔）。
+fn value_to_string(value: &serde_json::Value) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(b) = value.as_bool() {
+        return Some(if b { "yes" } else { "no" }.to_string());
+    }
+    value.as_f64().map(|n| n.to_string())
 }
 
 /// 从 mpv 属性查询结果解析存活探针快照（纯函数）。
@@ -1016,12 +1938,85 @@ impl VideoRenderer {
         self.host = None;
         self.base.set_hwnd(None);
     }
+
+    /// 首帧就绪时记录切换探针，并启动一次性 2s 稳定窗口线程。
+    ///
+    /// 只记录每路视频的第一次首帧；2s 后对比计数，输出一次性
+    /// `switch_drop_probe` 日志（瞬态 / 持续 / 无增长）。
+    fn record_switch_first_frame(&self) {
+        if video_diag_mode() == VideoDiagMode::Off {
+            return;
+        }
+        {
+            let probe = self.switch_probe.lock().unwrap_or_else(|e| e.into_inner());
+            if probe.first_frame.is_some() {
+                return;
+            }
+        }
+        let first_frame = query_drop_counts(&self.ipc);
+        let mut probe = self.switch_probe.lock().unwrap_or_else(|e| e.into_inner());
+        if probe.first_frame.is_some() {
+            return;
+        }
+        probe.first_frame = Some(first_frame);
+        probe.first_frame_at = Some(Instant::now());
+        drop(probe);
+
+        let ipc = self.ipc.clone();
+        let switch_probe = self.switch_probe.clone();
+        let file = self.file_path.clone();
+        let pid = self.base.process_pid();
+        let spawn = std::thread::Builder::new()
+            .name(format!("video-switch-probe-{}", pid.unwrap_or(0)))
+            .spawn(move || {
+                std::thread::sleep(VIDEO_SWITCH_PROBE_STABLE_DELAY);
+                let stable = query_drop_counts(&ipc);
+                // 进程已终止/查询全部失败：没有稳定窗口数据，跳过本次日志。
+                if stable.frame_drops.is_none()
+                    && stable.decoder_drops.is_none()
+                    && stable.vo_delayed.is_none()
+                {
+                    return;
+                }
+                let probe = switch_probe.lock().unwrap_or_else(|e| e.into_inner());
+                let (Some(first), Some(first_at)) = (probe.first_frame, probe.first_frame_at)
+                else {
+                    return;
+                };
+                let classification = classify_switch_drops(&probe.baseline, &first, &stable);
+                tracing::info!(
+                    target: "mirrorstar::video_diag",
+                    event = "switch_drop_probe",
+                    file = %file,
+                    pid = ?pid,
+                    classification,
+                    baseline_frame_drops = ?probe.baseline.frame_drops,
+                    baseline_decoder_drops = ?probe.baseline.decoder_drops,
+                    baseline_vo_delayed = ?probe.baseline.vo_delayed,
+                    first_frame_drops = ?first.frame_drops,
+                    first_frame_decoder_drops = ?first.decoder_drops,
+                    first_frame_vo_delayed = ?first.vo_delayed,
+                    stable_frame_drops = ?stable.frame_drops,
+                    stable_decoder_drops = ?stable.decoder_drops,
+                    stable_vo_delayed = ?stable.vo_delayed,
+                    stable_after_ms = first_at.elapsed().as_millis() as u64,
+                    "视频切换丢帧诊断"
+                );
+            });
+        if let Err(e) = spawn {
+            tracing::warn!(error = %e, "启动视频切换探针线程失败，已跳过本次切换丢帧诊断");
+        }
+    }
 }
 
 impl WallpaperRenderer for VideoRenderer {
     fn play(&mut self) -> Result<(), crate::MirrorStarError> {
         // 0. 清理旧宿主（revive 场景），确保不会复用已销毁的 HWND
         self.shutdown_host();
+        // 旧诊断线程随本次重启停止；成功后会在末尾启动新线程。
+        self.stop_diagnostics();
+        // 旧进程的丢帧计数不再有效，重置切换探针（基线在 IPC 连接后采集）。
+        *self.switch_probe.lock().unwrap_or_else(|e| e.into_inner()) = SwitchDropProbe::default();
 
         // revive 时沿用运行时设定：全屏恢复重建 mpv 前，先同步 PauseSender 中
         // 由用户实时调整后的音量/静音，避免回到配置初始值（配置仅在新建时种入）。
@@ -1086,6 +2081,18 @@ impl WallpaperRenderer for VideoRenderer {
 
         tracing::info!("mpv IPC 已连接");
 
+        // 切换瞬态诊断：新 mpv 进程尚未 loadfile，计数器即切换前基线。
+        // 属性查询失败按 0 处理（新进程尚未解码任何帧）；诊断关闭时不查询。
+        if video_diag_mode() != VideoDiagMode::Off {
+            let baseline = query_drop_counts(&self.ipc);
+            let mut probe = self.switch_probe.lock().unwrap_or_else(|e| e.into_inner());
+            probe.baseline = DropCounts {
+                frame_drops: Some(baseline.frame_drops.unwrap_or(0)),
+                decoder_drops: Some(baseline.decoder_drops.unwrap_or(0)),
+                vo_delayed: Some(baseline.vo_delayed.unwrap_or(0)),
+            };
+        }
+
         // 4. 等待 mpv 在宿主内创建子窗口（最多 2s）。
         //    宿主才是桌面嵌入对象；子窗口仅用于确认 VO 已初始化并记录诊断 hwnd。
         let child = match find_mpv_child(host_hwnd, pid) {
@@ -1148,31 +2155,6 @@ impl WallpaperRenderer for VideoRenderer {
                     // 误判为设备错误驱动 refresh_session_manager 重建 + 刷屏。
                     // ipc 另克隆一份供探测使用（与主流程自持的 ipc 相同 Arc）。
                     let outcome = probe_audio_track(&ipc_for_audio);
-                    // clarity-first-upscale（Task 2）：视频尺寸探测与解码队列调优。
-                    // 与音轨探测同批执行（此时 mpv 已进入播放），4K 以上视频放大
-                    // vd-queue-max-bytes 避免解码队列过小频繁丢帧/重建；失败仅记录
-                    // 日志、不阻塞播放，也不影响下方音量逻辑。
-                    // v15.0（audit-edge-clarity-followups）：video-params 未就绪时有界重试，
-                    // 避免 4K 解码队列调优被一次性静默跳过。已就绪（Done）首调即退出、不引入
-                    // 延迟；仅未就绪（Retry）才短暂 sleep 重试，达到上限后以 WARN 日志收尾，
-                    // 不阻塞同线程后续音量逻辑。
-                    let mut probe_outcome = VideoProbeResult::Done;
-                    for attempt in 0..VIDEO_PROBE_RETRIES {
-                        probe_outcome = probe_video_size_and_tune_queue(&ipc_for_audio);
-                        if probe_outcome == VideoProbeResult::Done {
-                            break;
-                        }
-                        if attempt + 1 < VIDEO_PROBE_RETRIES {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                VIDEO_PROBE_RETRY_INTERVAL_MS,
-                            ));
-                        }
-                    }
-                    if probe_outcome == VideoProbeResult::Retry {
-                        tracing::warn!(
-                            "video-params 多次重试仍未就绪，跳过解码队列调优（不影响播放）"
-                        );
-                    }
                     match outcome {
                         ProbeOutcome::HasAudio => {
                             // 有音轨（或探测不确定时保守视为有音轨）：WASAPI 会话注册晚于
@@ -1202,6 +2184,7 @@ impl WallpaperRenderer for VideoRenderer {
 
         self.base.set_state(WallpaperState::Playing);
         tracing::info!("视频壁纸开始播放");
+        self.start_diagnostics();
         Ok(())
     }
 
@@ -1266,6 +2249,8 @@ impl WallpaperRenderer for VideoRenderer {
     }
 
     fn terminate(&mut self) -> Result<(), crate::MirrorStarError> {
+        // 0. 先停诊断线程，避免其继续查询 IPC 与退出流程竞争。
+        self.stop_diagnostics();
         // 0. 先置终止状态（先于进程退出）——同步 base.state 与 shared_state，
         //    避免退出监听线程在进程退出时读到旧状态误报"mpv 子进程异常退出"。
         self.base.mark_terminated();
@@ -1322,6 +2307,53 @@ impl WallpaperRenderer for VideoRenderer {
         // mpv 不支持运行时动态更改视频缩放模式
         // 如需更改，需要重启 mpv 进程
         tracing::warn!("视频壁纸缩放模式已记录，需重启 mpv 生效");
+    }
+
+    fn set_video_quality(&mut self, quality: VideoQuality) {
+        self.quality = quality;
+        self.quality_code
+            .store(quality_to_code(quality), Ordering::Release);
+        self.quality_generation.fetch_add(1, Ordering::AcqRel);
+        // 已探测过色彩空间时按 SDR/HDR 选滤镜；未探测则用启动默认。
+        let is_hdr = hdr_state_to_option(self.hdr_state.load(Ordering::Acquire));
+        let (scale, cscale) = quality.filters_for(is_hdr);
+        let mut ipc = self.ipc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ipc) = ipc.as_mut() {
+            // scale/cscale 均支持运行时 set_property；失败仅告警，下次播放会按档位重建。
+            if let Err(e) = ipc.set_property("scale", scale) {
+                tracing::warn!(
+                    error = %e,
+                    scale,
+                    quality = ?quality,
+                    "运行时设置视频亮度缩放滤镜失败"
+                );
+            }
+            if let Err(e) = ipc.set_property("cscale", cscale) {
+                tracing::warn!(
+                    error = %e,
+                    cscale,
+                    quality = ?quality,
+                    "运行时设置视频色度缩放滤镜失败"
+                );
+            }
+            // HDR peak 三档映射：运行时 best-effort 同步。是否即时生效取决于 mpv，
+            // 最迟下次播放按启动参数生效；发送失败仅告警，不阻塞切档。
+            // 直通开启时强制 no，避免运行时切画质把直通 peak 改回 auto。
+            let hdr_peak = self.effective_hdr_compute_peak();
+            if let Err(e) = ipc.set_property("hdr-compute-peak", hdr_peak) {
+                tracing::warn!(
+                    error = %e,
+                    value = hdr_peak,
+                    quality = ?quality,
+                    "运行时设置 HDR peak 计算开关失败（最迟下次播放生效）"
+                );
+            }
+        }
+    }
+
+    fn set_hdr_passthrough(&mut self, enabled: bool) {
+        // 仅保存标志：参数在下次 play() 构建，正在播放时的重建由引擎编排。
+        self.hdr_passthrough = enabled;
     }
 
     fn set_speed(&mut self, speed: f32) {
@@ -1396,30 +2428,144 @@ impl WallpaperRenderer for VideoRenderer {
     /// - `--loop-file` 为全局选项，对 loadfile 加载的文件同样生效
     /// - path 经 serde_json 序列化转义，含中文/空格/反斜杠路径安全
     fn after_embed(&mut self) -> Result<(), crate::MirrorStarError> {
-        let mut ipc = self.ipc.lock().unwrap_or_else(|e| e.into_inner());
-        match ipc.as_mut() {
-            Some(ipc_client) => {
-                ipc_client.loadfile(&self.file_path)?;
-                // loadfile 成功后按当前速度下发（best-effort，失败不影响加载语义）
-                if let Err(e) = ipc_client.set_speed(self.speed) {
-                    tracing::warn!(
-                        error = %e,
-                        speed = self.speed,
-                        "loadfile 后下发播放速度失败（已跳过，不影响视频加载）"
+        {
+            let mut ipc = self.ipc.lock().unwrap_or_else(|e| e.into_inner());
+            match ipc.as_mut() {
+                Some(ipc_client) => {
+                    ipc_client.loadfile(&self.file_path)?;
+                    // loadfile 成功后按当前速度下发（best-effort，失败不影响加载语义）
+                    if let Err(e) = ipc_client.set_speed(self.speed) {
+                        tracing::warn!(
+                            error = %e,
+                            speed = self.speed,
+                            "loadfile 后下发播放速度失败（已跳过，不影响视频加载）"
+                        );
+                    }
+                    tracing::info!(
+                        file_path = %self.file_path,
+                        "窗口已嵌入 WorkerW，通过 IPC loadfile 从头加载视频"
                     );
                 }
-                tracing::info!(
-                    file_path = %self.file_path,
-                    "窗口已嵌入 WorkerW，通过 IPC loadfile 从头加载视频"
+                None => {
+                    tracing::error!("IPC 未连接，无法通过 loadfile 加载视频");
+                    return Err(crate::MirrorStarError::IpcError(
+                        "mpv IPC 未连接，loadfile 失败".to_string(),
+                    ));
+                }
+            }
+        }
+        // loadfile 后再探测色彩空间；探测线程异步切换，不阻塞首帧与嵌入流程。
+        self.spawn_scaler_probe();
+        Ok(())
+    }
+
+    /// 播放后异步探测视频色彩空间，并应用内容感知缩放滤镜。
+    ///
+    /// 性能/均衡档以 bicubic 启动；探测到 SDR 后切 spline36，HDR 保持 bicubic。
+    /// 画质档固定 EWA，不参与切换；探测失败保持启动默认。切换只发生在便宜档
+    /// 之间（实测 0–1 帧丢帧），不会在播放中切到 EWA。
+    fn spawn_scaler_probe(&self) {
+        let ipc = self.ipc.clone();
+        let hdr_state = self.hdr_state.clone();
+        let quality_code = self.quality_code.clone();
+        let quality_generation = self.quality_generation.clone();
+        let file_path = self.file_path.clone();
+        let spawn = std::thread::Builder::new()
+            .name("mirrorstar-video-scaler".to_string())
+            .spawn(move || {
+                // 队列 copy 降级检查不依赖 MIRRORSTAR_VIDEO_DIAG：本线程在 after_embed
+                // 后无条件启动，先于色彩空间探测执行一次（不新增常驻线程）。
+                check_copy_hwdec_once(&ipc);
+                let Some((gamma, primaries)) = poll_video_color_params(&ipc) else {
+                    tracing::debug!(
+                        target: "mirrorstar::video",
+                        event = "scaler_probe",
+                        file_path = %file_path,
+                        "视频色彩空间探测超时，保持启动缩放滤镜"
+                    );
+                    return;
+                };
+                let is_hdr = is_hdr_gamma(&gamma);
+                hdr_state.store(
+                    if is_hdr { HDR_STATE_HDR } else { HDR_STATE_SDR },
+                    Ordering::Release,
                 );
-                Ok(())
-            }
-            None => {
-                tracing::error!("IPC 未连接，无法通过 loadfile 加载视频");
-                Err(crate::MirrorStarError::IpcError(
-                    "mpv IPC 未连接，loadfile 失败".to_string(),
-                ))
-            }
+
+                if is_hdr {
+                    tracing::debug!(
+                        target: "mirrorstar::video",
+                        event = "scaler_probe",
+                        file_path = %file_path,
+                        gamma = %gamma,
+                        primaries = %primaries,
+                        "HDR 视频保持 bicubic 启动滤镜"
+                    );
+                    return;
+                }
+
+                // SDR：按最新画质档位切换；画质档固定 EWA，不参与内容感知切换。
+                for _ in 0..2 {
+                    let generation = quality_generation.load(Ordering::Acquire);
+                    let quality = quality_from_code(quality_code.load(Ordering::Acquire));
+                    if quality == VideoQuality::Quality {
+                        tracing::debug!(
+                            target: "mirrorstar::video",
+                            event = "scaler_probe",
+                            file_path = %file_path,
+                            gamma = %gamma,
+                            primaries = %primaries,
+                            "画质档固定 EWA，跳过内容感知缩放切换"
+                        );
+                        return;
+                    }
+                    let (scale, cscale) = quality.filters_for(Some(false));
+                    if generation != quality_generation.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let (current_scale, current_cscale) = read_scaler_filters(&ipc);
+                    if current_scale.as_deref() == Some(scale)
+                        && current_cscale.as_deref() == Some(cscale)
+                    {
+                        tracing::debug!(
+                            target: "mirrorstar::video",
+                            event = "scaler_probe",
+                            file_path = %file_path,
+                            gamma = %gamma,
+                            primaries = %primaries,
+                            scale,
+                            cscale,
+                            "SDR 缩放滤镜已是目标值，跳过重复切换"
+                        );
+                        return;
+                    }
+                    let before = query_drop_counts(&ipc);
+                    let applied = apply_scaler_filters(&ipc, scale, cscale);
+                    let after = query_drop_counts(&ipc);
+                    tracing::debug!(
+                        target: "mirrorstar::video",
+                        event = "scaler_switch",
+                        file_path = %file_path,
+                        gamma = %gamma,
+                        primaries = %primaries,
+                        quality = ?quality,
+                        scale,
+                        cscale,
+                        applied,
+                        frame_drops_before = ?before.frame_drops,
+                        frame_drops_after = ?after.frame_drops,
+                        "内容感知缩放滤镜已应用"
+                    );
+                    return;
+                }
+                tracing::debug!(
+                    target: "mirrorstar::video",
+                    event = "scaler_probe",
+                    file_path = %file_path,
+                    "画质档位在探测期间持续变化，跳过本次缩放切换"
+                );
+            });
+        if let Err(e) = spawn {
+            tracing::warn!(error = %e, "启动视频色彩空间探测线程失败");
         }
     }
 
@@ -1427,7 +2573,11 @@ impl WallpaperRenderer for VideoRenderer {
     /// 才认为首帧已渲染，避免 terminate 旧壁纸时新窗未显示首帧导致黑屏。
     fn poll_first_frame_ready(&mut self) -> Result<bool, crate::MirrorStarError> {
         let status = self.diagnostic_playback_status()?;
-        Ok(video_first_frame_ready(&status))
+        let ready = video_first_frame_ready(&status);
+        if ready {
+            self.record_switch_first_frame();
+        }
+        Ok(ready)
     }
 
     fn liveness_probe(&mut self) -> Option<LivenessProbe> {
@@ -1633,6 +2783,7 @@ impl WallpaperRenderer for VideoRenderer {
 
 impl Drop for VideoRenderer {
     fn drop(&mut self) {
+        self.stop_diagnostics();
         if self.base.state() != WallpaperState::Terminated {
             // v41-W-007 修复：显式断开 IPC socket 句柄，再调用 stop_immediate 终止进程。
             //
@@ -1687,8 +2838,20 @@ mod tests {
     };
 
     fn create_renderer(mode: ScalingMode) -> VideoRenderer {
+        create_renderer_with_quality(mode, VideoQuality::Balanced)
+    }
+
+    fn create_renderer_with_quality(mode: ScalingMode, quality: VideoQuality) -> VideoRenderer {
         // 测试中不需要 VolumeControl（不会实际调用 COM）
-        VideoRenderer::new("test_video.mp4".to_string(), mode, None, 0.8, false, 1.0)
+        VideoRenderer::new(
+            "test_video.mp4".to_string(),
+            mode,
+            None,
+            0.8,
+            false,
+            1.0,
+            quality,
+        )
     }
 
     /// 验证 `new()` 按传入值初始化音量 / 静音 / 速度（配置种入路径，不触发进程启动）。
@@ -1701,10 +2864,16 @@ mod tests {
             0.3,
             true,
             1.5,
+            VideoQuality::Quality,
         );
         assert_eq!(renderer.volume, 0.3, "音量应初始化为传入值");
         assert!(renderer.muted, "静音状态应初始化为传入值");
         assert_eq!(renderer.speed, 1.5, "播放速度应初始化为传入值");
+        assert_eq!(
+            renderer.quality,
+            VideoQuality::Quality,
+            "画质档位应初始化为传入值"
+        );
     }
 
     // ========== video_first_frame_ready 纯函数测试（DR-33 原子交换就绪判断） ==========
@@ -1761,6 +2930,215 @@ mod tests {
     }
 
     // ========== 存活探针：liveness_probe_from_status 解析测试 ==========
+
+    #[test]
+    fn video_diag_mode_parses_default_off_and_verbose() {
+        assert_eq!(video_diag_mode_from_value(None), VideoDiagMode::Anomaly);
+        for value in ["0", "false", "FALSE", "no", "off"] {
+            assert_eq!(
+                video_diag_mode_from_value(Some(value)),
+                VideoDiagMode::Off,
+                "{value} 应关闭诊断"
+            );
+        }
+        for value in ["1", "true", "TRUE", "yes", "on", " On ", "verbose"] {
+            assert_eq!(
+                video_diag_mode_from_value(Some(value)),
+                VideoDiagMode::Verbose,
+                "{value} 应输出全量快照"
+            );
+        }
+        assert_eq!(
+            video_diag_mode_from_value(Some("random")),
+            VideoDiagMode::Anomaly
+        );
+    }
+
+    fn diagnostics_sample(decoder_drops: i64, frame_drops: i64, hwdec: &str) -> VideoDiagnostics {
+        VideoDiagnostics {
+            decoder_frame_drop_count: Some(decoder_drops),
+            frame_drop_count: Some(frame_drops),
+            hwdec_current: Some(hwdec.to_string()),
+            idle_active: Some(false),
+            eof_reached: Some(false),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn video_diag_tracker_absorbs_baseline_and_requires_two_deltas() {
+        let mut tracker = VideoDiagTracker::default();
+        // 切换瞬间的 5 次丢弃进入基线，不报异常。
+        assert!(tracker
+            .observe(&diagnostics_sample(5, 5, "d3d11va"))
+            .is_empty());
+        assert!(tracker
+            .observe(&diagnostics_sample(5, 5, "d3d11va"))
+            .is_empty());
+        // 第一次增量只累计 streak，不立即报。
+        assert!(tracker
+            .observe(&diagnostics_sample(6, 6, "d3d11va"))
+            .is_empty());
+        // 连续第二次增量才报解码/VO 异常。
+        let kinds = tracker.observe(&diagnostics_sample(7, 7, "d3d11va"));
+        assert!(kinds.contains(&AnomalyKind::DecoderStarvation));
+        assert!(kinds.contains(&AnomalyKind::VoOrGpu));
+    }
+
+    #[test]
+    fn video_diag_tracker_software_decode_reports_once() {
+        let mut tracker = VideoDiagTracker::default();
+        tracker.observe(&diagnostics_sample(0, 0, "no"));
+        let kinds = tracker.observe(&diagnostics_sample(0, 0, "no"));
+        assert_eq!(kinds, vec![AnomalyKind::SoftwareDecode]);
+        tracker.mark_logged(&kinds, Instant::now());
+        // 已记录过软解，后续不再重复推送。
+        let kinds = tracker.observe(&diagnostics_sample(0, 0, "no"));
+        assert!(!kinds.contains(&AnomalyKind::SoftwareDecode));
+    }
+
+    #[test]
+    fn switch_drop_probe_classifies_transient_sustained_and_none() {
+        let baseline = DropCounts {
+            frame_drops: Some(0),
+            decoder_drops: Some(0),
+            vo_delayed: Some(0),
+        };
+        let transient = DropCounts {
+            frame_drops: Some(5),
+            decoder_drops: Some(5),
+            vo_delayed: Some(0),
+        };
+        assert_eq!(
+            classify_switch_drops(&baseline, &transient, &transient),
+            "transient"
+        );
+        let sustained = DropCounts {
+            frame_drops: Some(8),
+            ..transient
+        };
+        assert_eq!(
+            classify_switch_drops(&baseline, &transient, &sustained),
+            "sustained"
+        );
+        assert_eq!(
+            classify_switch_drops(&baseline, &baseline, &baseline),
+            "none"
+        );
+        // 缺失值不参与增长判定，避免把查询失败误判为持续丢帧。
+        assert!(!transient.grew_from(&DropCounts::default()));
+    }
+
+    #[test]
+    fn video_diagnostics_cadence_and_hint_classify_non_integer_and_drops() {
+        let map = serde_json::json!({
+            "container-fps": 60.0,
+            "display-fps": 165.0,
+            "frame-drop-count": 8,
+            "decoder-frame-drop-count": 5,
+            "hwdec-current": "no",
+        });
+        let diag = VideoDiagnostics::from_map(map.as_object().unwrap());
+        assert_eq!(diag.cadence(), "non_integer");
+        let hint = diag.hint();
+        for expected in [
+            "decoder_starvation",
+            "vo_or_gpu",
+            "software_decode",
+            "cadence",
+        ] {
+            assert!(hint.contains(expected), "hint={hint} 缺少 {expected}");
+        }
+    }
+
+    #[test]
+    fn video_diagnostics_cadence_integer_ratio_is_smooth() {
+        let map = serde_json::json!({
+            "container-fps": 60.0,
+            "display-fps": 120.0,
+            "frame-drop-count": 0,
+            "decoder-frame-drop-count": 0,
+            "hwdec-current": "d3d11va",
+        });
+        let diag = VideoDiagnostics::from_map(map.as_object().unwrap());
+        assert_eq!(diag.cadence(), "integer");
+        assert_eq!(diag.hint(), "none");
+    }
+
+    #[test]
+    fn video_diagnostics_from_map_parses_fields_and_error_objects() {
+        let map = serde_json::json!({
+            "time-pos": 3.5,
+            "width": 3840,
+            "height": 2160,
+            "container-fps": 60.0,
+            "display-fps": 165.0,
+            "estimated-vf-fps": 59.9,
+            "frame-drop-count": 2,
+            "decoder-frame-drop-count": 1,
+            "vo-delayed-frame-count": 3,
+            "hwdec-current": "d3d11va",
+            "video-format": "yuv420p",
+            "pause": false,
+            "idle-active": false,
+            "eof-reached": false,
+            "width-error": {"error": "x"},
+        });
+        let diag = VideoDiagnostics::from_map(map.as_object().unwrap());
+        assert_eq!(diag.time_pos, Some(3.5));
+        assert_eq!(diag.width, Some(3840));
+        assert_eq!(diag.height, Some(2160));
+        assert_eq!(diag.frame_drop_count, Some(2));
+        assert_eq!(diag.decoder_frame_drop_count, Some(1));
+        assert_eq!(diag.vo_delayed_frame_count, Some(3));
+        assert_eq!(diag.hwdec_current.as_deref(), Some("d3d11va"));
+        assert_eq!(diag.paused, Some(false));
+        assert_eq!(diag.idle_active, Some(false));
+    }
+
+    #[test]
+    fn video_diagnostics_parses_hdr_fields_and_flag_tolerance() {
+        let map = serde_json::json!({
+            "video-params": {
+                "gamma": "pq",
+                "primaries": "bt.2020",
+                "pixelformat": "p010",
+                "sig-peak": 1000.0,
+            },
+            "hdr-compute-peak": false,
+            "tone-mapping": "auto",
+            "target-colorspace-hint": true,
+        });
+        let diag = VideoDiagnostics::from_map(map.as_object().unwrap());
+        assert_eq!(diag.hdr_gamma.as_deref(), Some("pq"));
+        assert_eq!(diag.hdr_primaries.as_deref(), Some("bt.2020"));
+        assert_eq!(diag.hdr_pixelformat.as_deref(), Some("p010"));
+        assert_eq!(diag.hdr_sig_peak.as_deref(), Some("1000"));
+        // 布尔 false 归一为 "no"（与 mpv 参数值一致）
+        assert_eq!(diag.hdr_compute_peak.as_deref(), Some("no"));
+        assert_eq!(diag.tone_mapping.as_deref(), Some("auto"));
+        assert_eq!(diag.target_colorspace_hint.as_deref(), Some("yes"));
+
+        // sig_peak 下划线兼容 + 字符串/布尔混合容错
+        let map = serde_json::json!({
+            "video-params": {"sig_peak": "400"},
+            "hdr-compute-peak": "auto",
+            "tone-mapping": false,
+            "target-colorspace-hint": "no",
+        });
+        let diag = VideoDiagnostics::from_map(map.as_object().unwrap());
+        assert_eq!(diag.hdr_sig_peak.as_deref(), Some("400"));
+        assert_eq!(diag.hdr_compute_peak.as_deref(), Some("auto"));
+        assert_eq!(diag.tone_mapping.as_deref(), Some("no"));
+        assert_eq!(diag.target_colorspace_hint.as_deref(), Some("no"));
+
+        // 属性缺失 / 错误对象 → None，不 panic
+        let map = serde_json::json!({ "video-params": {"error": "x"} });
+        let diag = VideoDiagnostics::from_map(map.as_object().unwrap());
+        assert!(diag.hdr_gamma.is_none());
+        assert!(diag.hdr_sig_peak.is_none());
+        assert!(diag.hdr_compute_peak.is_none());
+    }
 
     #[test]
     fn liveness_probe_from_status_parses_booleans() {
@@ -1939,6 +3317,120 @@ mod tests {
     // ========== Common args tests ==========
 
     #[test]
+    fn hdr_gamma_detection_covers_pq_hlg_and_sdr() {
+        for hdr in ["pq", "hlg", "smpte2084", "arib-std-b67", " PQ "] {
+            assert!(is_hdr_gamma(hdr), "{hdr} 应判定为 HDR");
+        }
+        for sdr in ["srgb", "bt.1886", "gamma2.2", "linear"] {
+            assert!(!is_hdr_gamma(sdr), "{sdr} 应判定为 SDR");
+        }
+    }
+
+    #[test]
+    fn quality_code_roundtrip_and_unknown_fallback() {
+        for quality in [
+            VideoQuality::Performance,
+            VideoQuality::Balanced,
+            VideoQuality::Quality,
+        ] {
+            assert_eq!(quality_from_code(quality_to_code(quality)), quality);
+        }
+        assert_eq!(quality_from_code(255), VideoQuality::Balanced);
+        assert_eq!(hdr_state_to_option(HDR_STATE_UNKNOWN), None);
+        assert_eq!(hdr_state_to_option(HDR_STATE_SDR), Some(false));
+        assert_eq!(hdr_state_to_option(HDR_STATE_HDR), Some(true));
+    }
+
+    #[test]
+    fn build_mpv_args_quality_profiles() {
+        for (quality, scale, cscale, hdr_peak) in [
+            (VideoQuality::Performance, "bicubic", "bicubic", "no"),
+            (VideoQuality::Balanced, "bicubic", "bicubic", "no"),
+            (
+                VideoQuality::Quality,
+                "ewa_lanczossharp",
+                "ewa_lanczossharp",
+                "auto",
+            ),
+        ] {
+            let args = create_renderer_with_quality(ScalingMode::Fill, quality).build_mpv_args();
+            assert!(
+                args.contains(&format!("--scale={scale}")),
+                "{quality:?} 缺少 --scale={scale}"
+            );
+            assert!(
+                args.contains(&format!("--cscale={cscale}")),
+                "{quality:?} 缺少 --cscale={cscale}"
+            );
+            assert!(
+                args.contains(&format!("--hdr-compute-peak={hdr_peak}")),
+                "{quality:?} 缺少 --hdr-compute-peak={hdr_peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_mpv_args_hdr_passthrough_toggle() {
+        // 关闭（默认）：不传直通参数，peak 仍按画质档（画质档 = auto）。
+        let mut renderer = create_renderer_with_quality(ScalingMode::Fill, VideoQuality::Quality);
+        let args = renderer.build_mpv_args();
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.starts_with("--target-colorspace-hint")),
+            "直通关闭时不得包含 --target-colorspace-hint 参数"
+        );
+        assert!(args.contains(&"--hdr-compute-peak=auto".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("--tone-mapping")));
+        assert!(!args.iter().any(|a| a.contains("clip")));
+
+        // 开启：追加两个 hint 参数，peak 覆盖为 no 且只出现一次。
+        renderer.set_hdr_passthrough(true);
+        let args = renderer.build_mpv_args();
+        assert!(args.contains(&"--target-colorspace-hint=yes".to_string()));
+        assert!(args.contains(&"--target-colorspace-hint-mode=source".to_string()));
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.starts_with("--hdr-compute-peak="))
+                .count(),
+            1,
+            "--hdr-compute-peak 只应出现一次"
+        );
+        assert!(args.contains(&"--hdr-compute-peak=no".to_string()));
+        // 嵌入稳定性参数保持不变，且不引入 tone-mapping / clip。
+        assert!(args.contains(&"--vo=gpu".to_string()));
+        assert!(args.contains(&"--d3d11-flip=no".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("--tone-mapping")));
+        assert!(!args.iter().any(|a| a.contains("clip")));
+    }
+
+    #[test]
+    fn effective_hdr_compute_peak_respects_passthrough() {
+        let mut quality = create_renderer_with_quality(ScalingMode::Fill, VideoQuality::Quality);
+        assert_eq!(quality.effective_hdr_compute_peak(), "auto");
+        quality.set_hdr_passthrough(true);
+        assert_eq!(
+            quality.effective_hdr_compute_peak(),
+            "no",
+            "直通开启时画质档也必须强制 no"
+        );
+
+        let mut balanced = create_renderer_with_quality(ScalingMode::Fill, VideoQuality::Balanced);
+        assert_eq!(balanced.effective_hdr_compute_peak(), "no");
+        balanced.set_hdr_passthrough(true);
+        assert_eq!(balanced.effective_hdr_compute_peak(), "no");
+    }
+
+    #[test]
+    fn is_copy_hwdec_detects_copy_suffix_only() {
+        assert!(is_copy_hwdec("d3d11va-copy"));
+        assert!(is_copy_hwdec("dxva2-copy"));
+        assert!(!is_copy_hwdec("d3d11va"));
+        assert!(!is_copy_hwdec("no"));
+        assert!(!is_copy_hwdec(""));
+    }
+
+    #[test]
     fn build_mpv_args_contains_common_args() {
         let renderer = create_renderer(ScalingMode::Fill);
         let args = renderer.build_mpv_args();
@@ -1966,24 +3458,35 @@ mod tests {
             );
         }
 
-        // v10-A：缓存与解码队列限制参数
-        assert!(args.contains(&"--cache=no".to_string()));
-        assert!(args.contains(&"--vd-queue-max-bytes=16777216".to_string()));
+        // v10-A + 循环间隙优化：缓存与解码队列限制参数
+        assert!(args.contains(&"--cache=yes".to_string()));
+        // 默认小队列：5 帧 / 0.2s / 192MB，保持原生 d3d11va
+        assert!(args.contains(&"--vd-queue-enable=yes".to_string()));
+        assert!(args.contains(&"--vd-queue-max-samples=5".to_string()));
+        assert!(args.contains(&"--vd-queue-max-secs=0.2".to_string()));
+        assert!(args.contains(&"--vd-queue-max-bytes=201326592".to_string()));
         assert!(args.contains(&"--ad-queue-max-bytes=4194304".to_string()));
-        // clarity-first-upscale（Task 2）：基础升采样滤镜（lanczos sharp 变体），
-        // 1080p 视频放大到 4K 屏时高质量升采样、边缘更锐利
-        assert!(args.contains(&"--scale=ewa_lanczossharp".to_string()));
-        // v11.0：demuxer 后退缓冲清零 + 禁用时间维度缓存参数
+        // 画质档位默认 Balanced：启动时先用 bicubic，SDR 探测后再切 spline36
+        assert!(args.contains(&"--scale=bicubic".to_string()));
+        assert!(args.contains(&"--cscale=bicubic".to_string()));
+        // HDR peak 默认 Balanced：关闭逐帧峰值计算
+        assert!(args.contains(&"--hdr-compute-peak=no".to_string()));
+        // 不显式传 --tone-mapping，尤其不得出现 clip
+        assert!(
+            !args.iter().any(|a| a.starts_with("--tone-mapping")),
+            "不应显式传 --tone-mapping（保持 mpv 默认 auto，禁止 clip）"
+        );
+        // v11.0：demuxer 后退缓冲清零；0.5s 时间维度缓存
         assert!(args.contains(&"--demuxer-max-back-bytes=0".to_string()));
-        assert!(args.contains(&"--cache-secs=0".to_string()));
-        // Task 4：进一步限流降内存参数（软解线程上限 + demuxer 预读时间窗减半）
+        assert!(args.contains(&"--cache-secs=0.5".to_string()));
+        // Task 4：软解线程上限 + 0.5s 前向预读
         assert!(
             args.contains(&"--vd-lavc-threads=4".to_string()),
             "应限制视频软解线程数为 4"
         );
         assert!(
             args.contains(&"--demuxer-readahead-secs=0.5".to_string()),
-            "应将 demuxer 前向预读时间窗降为 0.5s"
+            "应使用 0.5s 前向预读，配合 0.5s 缓存"
         );
         // 根因 D：--d3d11-flip=no 强制 bitblt 呈现模式，避免嵌入 WorkerW 后 flip-model 纹理创建失败黑屏
         assert!(args.contains(&"--d3d11-flip=no".to_string()));
@@ -2008,10 +3511,10 @@ mod tests {
             args.contains(&"--vd-lavc-threads=4".to_string()),
             "应包含 --vd-lavc-threads=4 以限制软解线程缓冲"
         );
-        // demuxer 前向预读时间窗减半（默认 1s → 0.5s），压缩 demuxer 包队列内存。
+        // 0.5s 前向预读，配合 cache=yes + cache-secs=0.5 降低循环点欠载。
         assert!(
             args.contains(&"--demuxer-readahead-secs=0.5".to_string()),
-            "应包含 --demuxer-readahead-secs=0.5 以压缩 demuxer 预读内存"
+            "应包含 --demuxer-readahead-secs=0.5 以支持 0.5s 循环缓存"
         );
     }
 
@@ -2144,6 +3647,7 @@ mod tests {
             0.8,
             false,
             1.0,
+            VideoQuality::Balanced,
         );
         renderer.play().expect("宿主 + --wid 启动应成功");
 
@@ -2257,62 +3761,20 @@ mod tests {
         );
     }
 
-    // ========== clarity-first-upscale：vd_queue_max_bytes 解码队列调优测试 ==========
+    // ========== 默认小队列参数契约 ==========
 
     #[test]
-    fn vd_queue_max_bytes_keeps_16mb_for_1080p() {
-        // 1080p：单帧 = 1920×1080×1.5 = 3,110,400B（≈3MB）< 16MB，
-        // 未超阈值 → 保持 16MB 内存优先默认。
-        assert_eq!(vd_queue_max_bytes(1920, 1080), 16 * 1024 * 1024);
-    }
-
-    #[test]
-    fn vd_queue_max_bytes_scales_for_4k() {
-        // 4K：单帧 = 3840×2160×1.5 = 12,441,600B（≈12.4MB）> 16MB →
-        // max(16MB, 12,441,600×3 = 37,324,800B≈37.3MB) = 37,324,800B（≈38MB）。
-        assert_eq!(vd_queue_max_bytes(3840, 2160), 37_324_800);
-    }
-
-    #[test]
-    fn vd_queue_max_bytes_scales_for_8k() {
-        // 8K：单帧 = 7680×4320×1.5 = 49,766,400B（≈49.8MB）> 16MB →
-        // max(16MB, 49,766,400×3 = 149,299,200B≈149.3MB) = 149,299,200B（≈150MB）。
-        assert_eq!(vd_queue_max_bytes(7680, 4320), 149_299_200);
-    }
-
-    #[test]
-    fn vd_queue_max_bytes_zero_and_overflow_safe() {
-        // 极端输入不 panic：0 尺寸 / 超大尺寸（saturating 溢出保护）均安全。
-        assert_eq!(vd_queue_max_bytes(0, 0), 16 * 1024 * 1024);
-        assert_eq!(vd_queue_max_bytes(u64::MAX, u64::MAX), u64::MAX);
-        // 3840×2160：单帧 12,441,600 字节 → max(16MB, 帧×3) = 37,324,800。
-        // 「单帧未超 16MB 不调优」的判定在 probe_video_size_and_tune_queue 中完成，
-        // 本函数只负责放大值的计算。
-        assert_eq!(vd_queue_max_bytes(3840, 2160), 37_324_800);
-        // 7680×4320（8K）：单帧 49,766,400 字节 > 16MB，放大为单帧×3
-        assert_eq!(vd_queue_max_bytes(7680, 4320), 7680 * 4320 * 3 / 2 * 3);
-    }
-
-    // ========== clarity-first-upscale：parse_dimension 宽高解析测试 ==========
-
-    #[test]
-    fn parse_dimension_success_and_failure() {
-        use serde_json::json;
-        // 成功：mpv JSON IPC 对 video-params 子属性返回 JSON 数字（随包 mpv 实测）
-        assert_eq!(parse_dimension(&json!(3840)), Some(3840));
-        assert_eq!(parse_dimension(&json!(2160)), Some(2160));
-        // 成功（兼容分支）：历史字符串形态
-        assert_eq!(parse_dimension(&json!("1920")), Some(1920));
-        assert_eq!(parse_dimension(&json!("2160")), Some(2160));
-        // 失败：非数字字符串 / 小数 / 负数 / Null / 浮点数字 / 负数数字均跳过
-        assert_eq!(parse_dimension(&json!("abc")), None);
-        assert_eq!(parse_dimension(&json!("12.5")), None);
-        assert_eq!(parse_dimension(&json!("-1")), None);
-        assert_eq!(parse_dimension(&serde_json::Value::Null), None);
-        assert_eq!(parse_dimension(&json!(12.5)), None);
-        assert_eq!(parse_dimension(&json!(-1)), None);
-        // 失败：超出 u64 范围的超大数字字符串
-        assert_eq!(parse_dimension(&json!("18446744073709551616")), None);
+    fn vd_queue_defaults_are_small_and_native_safe() {
+        // 5 帧 / 0.2s / 192MB：保持原生 d3d11va，避免触发 copy 模式。
+        assert_eq!(VD_QUEUE_MAX_SAMPLES, 5);
+        assert_eq!(VD_QUEUE_MAX_SECS, "0.2");
+        assert_eq!(VD_QUEUE_MAX_BYTES, 192 * 1024 * 1024);
+        const {
+            assert!(
+                VD_QUEUE_MAX_BYTES > 5 * 3840 * 2160 * 3,
+                "192MB 必须覆盖 4K 10bit 5 帧（约 124.5MB）"
+            )
+        };
     }
 
     // ========== W11 修复测试：COM 降级时跳过 WASAPI 调用 ==========
@@ -2759,8 +4221,15 @@ mod tests {
             volume: 1.0,
             muted: false,
             speed: 1.0,
+            quality: VideoQuality::Balanced,
+            hdr_state: Arc::new(AtomicU8::new(HDR_STATE_UNKNOWN)),
+            quality_code: Arc::new(AtomicU8::new(quality_to_code(VideoQuality::Balanced))),
+            quality_generation: Arc::new(AtomicU64::new(0)),
             volume_control: None,
             host: None,
+            diag_stop: Arc::new(AtomicBool::new(false)),
+            switch_probe: Arc::new(Mutex::new(SwitchDropProbe::default())),
+            hdr_passthrough: false,
         };
 
         // 启动长生命周期进程：ping -t 持续 ping，进程不会自行退出，必须由 stop_immediate 终止

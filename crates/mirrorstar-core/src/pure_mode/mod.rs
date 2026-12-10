@@ -336,7 +336,7 @@ mod tests {
         use windows::Win32::Foundation::HWND;
 
         // 故意传入无效句柄（非空伪句柄 + 空句柄）
-        let invalid = [HWND(1 as *mut _), HWND::default()];
+        let invalid = [HWND(std::ptr::dangling_mut()), HWND::default()];
         register_lifted(&invalid);
 
         // 断言注册表已覆盖式写入为传入的 2 个句柄

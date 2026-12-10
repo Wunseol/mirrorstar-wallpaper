@@ -51,6 +51,7 @@ fn video_wallpaper_fullpath_diagnostic() {
         0.8,
         false,
         1.0,
+        mirrorstar_core::config::settings::VideoQuality::Balanced,
     );
 
     // Step 1: play() —— 创建隐藏视频宿主 + mpv --wid 启动 + IPC 连接 + 找宿主子窗口

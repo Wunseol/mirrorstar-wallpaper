@@ -53,7 +53,7 @@ members = [
     "crates/mirrorstar-wp-proc",
     "crates/mirrorstar-ui",
 ]
-# [workspace.package] version = "0.1.8", edition = "2021", rust-version = "1.92"
+# [workspace.package] version = "0.1.9", edition = "2021", rust-version = "1.92"
 # 依赖在 [workspace.dependencies] 统一声明，子 crate 以 workspace = true 引用
 ```
 

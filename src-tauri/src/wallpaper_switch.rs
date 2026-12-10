@@ -459,9 +459,9 @@ mod tests {
     #[test]
     fn switch_policy_preserves_native_clear_semantics() {
         // 手动路径改动前恒先清系统壁纸；轮播改动前不清（整机 SPI，误清会波及其它显示器）。
-        assert!(SwitchPolicy::MANUAL.clear_native_when_no_old);
-        assert!(!SwitchPolicy::SCHEDULER.clear_native_when_no_old);
-        assert!(SwitchPolicy::MANUAL.sync_playback_settings);
-        assert!(!SwitchPolicy::SCHEDULER.sync_playback_settings);
+        const { assert!(SwitchPolicy::MANUAL.clear_native_when_no_old) };
+        const { assert!(!SwitchPolicy::SCHEDULER.clear_native_when_no_old) };
+        const { assert!(SwitchPolicy::MANUAL.sync_playback_settings) };
+        const { assert!(!SwitchPolicy::SCHEDULER.sync_playback_settings) };
     }
 }

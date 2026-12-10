@@ -7,7 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::audio::volume::VolumeControl;
 use crate::config::normalize_path_key;
-use crate::config::settings::{Arrangement, AudioConfig, VideoConfig};
+use crate::config::settings::{Arrangement, AudioConfig, VideoConfig, VideoQuality};
 use crate::desktop::native_wallpaper;
 use crate::desktop::DesktopIntegrator;
 use crate::wallpaper::gif::GifRenderer;
@@ -41,6 +41,10 @@ pub struct RendererConfig {
     pub audio_muted: bool,
     /// 新建渲染器的初始播放速度（1.0 = 常速）
     pub video_speed: f32,
+    /// 新建渲染器的视频画质档位
+    pub video_quality: VideoQuality,
+    /// 新建视频渲染器的 HDR 直通开关（实验，默认 false）
+    pub video_hdr_passthrough: bool,
 }
 
 /// GIF 内存管理配置（内部加锁，允许 `&self` 更新）
@@ -292,6 +296,10 @@ pub struct WallpaperEngine {
     pub(crate) audio_muted: bool,
     /// 新建渲染器的初始播放速度（配置为唯一真相源，由 `set_playback_settings` 从 AppConfig 种入）
     pub(crate) video_speed: f32,
+    /// 新建渲染器的视频画质档位（配置为唯一真相源）
+    pub(crate) video_quality: VideoQuality,
+    /// 新建视频渲染器的 HDR 直通开关（配置为唯一真相源，实验项默认 false）
+    pub(crate) video_hdr_passthrough: bool,
     /// 快速控制发送端映射：显示器ID -> PauseSender
     ///
     /// # v41-W-004 调用方契约（重要）
@@ -455,6 +463,8 @@ impl WallpaperEngine {
             audio_volume: audio.volume,
             audio_muted: audio.muted,
             video_speed: video.speed,
+            video_quality: video.quality,
+            video_hdr_passthrough: video.hdr_passthrough,
             pause_senders: HashMap::new(),
             pause_reasons: std::sync::Mutex::new(PauseReason(0)),
             global_state_changed,
@@ -499,6 +509,69 @@ impl WallpaperEngine {
     /// 纯净模式临时视频覆盖窗）都通过 [`Self::renderer_config`] 读取本字段快照。
     /// 非法速度回退 1.0（与 `VideoConfig::validate` 一致）。
     /// 非有限音量回退默认值（NaN/Inf 会污染 WASAPI 调用）。
+    /// 设置视频画质档位，并实时下发给所有活跃视频渲染器。
+    ///
+    /// 配置为唯一真相源：`update_config` / 配置热重载在更新 ConfigManager 后调用本方法，
+    /// 既更新新建渲染器的默认档位，也对当前播放中的 mpv 下发 `scale`/`cscale`。
+    pub fn set_video_quality(&mut self, quality: VideoQuality) {
+        self.video_quality = quality;
+        for renderer in self.wallpapers.values_mut() {
+            renderer.set_video_quality(quality);
+        }
+    }
+
+    /// 设置 HDR 直通开关，并对**正在播放**的视频壁纸立即重建生效。
+    ///
+    /// - 相同取值直接返回（幂等）；
+    /// - 对所有存在渲染器的视频显示器更新渲染器标志；
+    /// - 仅 `Playing` 的渲染器走 `terminate → play → reembed → after_embed` 重建
+    ///   （mpv 启动参数只能在重建时改变）；Paused / Terminated 只更新标志，
+    ///   下次 `play()` 自然使用新参数，不强行恢复播放；
+    /// - 重建失败只记录 error，不回滚配置值、不阻塞设置保存。
+    pub fn set_hdr_passthrough(&mut self, enabled: bool) {
+        if self.video_hdr_passthrough == enabled {
+            return;
+        }
+        self.video_hdr_passthrough = enabled;
+        tracing::info!(enabled, "HDR 直通开关已更新");
+
+        // 先收集 display_id，避免遍历 wallpaper_sources 时与随后 &mut self 调用借用冲突。
+        let mut display_ids: Vec<String> = self
+            .wallpaper_sources
+            .iter()
+            .filter(|(display_id, (_, wallpaper_type))| {
+                *wallpaper_type == WallpaperType::Video
+                    && self.wallpapers.contains_key(display_id.as_str())
+            })
+            .map(|(display_id, _)| display_id.clone())
+            .collect();
+        display_ids.sort();
+
+        for display_id in display_ids {
+            let playing = match self.wallpapers.get_mut(&display_id) {
+                Some(renderer) => {
+                    renderer.set_hdr_passthrough(enabled);
+                    renderer.state() == WallpaperState::Playing
+                }
+                None => continue,
+            };
+            if !playing {
+                // Paused / Terminated：只更新标志，不强行播放（下次 play 生效）。
+                continue;
+            }
+            if let Err(e) = self.rebuild_renderer(&display_id, "HDR 直通切换后重启视频壁纸失败")
+            {
+                tracing::error!(
+                    display_id,
+                    error = %e,
+                    "HDR 直通切换后重建视频壁纸失败（配置已保存，下次播放使用新标志）"
+                );
+                continue;
+            }
+            tracing::info!(display_id, enabled, "HDR 直通切换：视频壁纸已按新参数重建");
+        }
+    }
+
     pub fn set_playback_settings(&mut self, volume: f32, muted: bool, speed: f32) {
         // 非有限音量回退默认值：clamp 对 NaN 无收敛作用，NaN 会一路传到 WASAPI。
         let volume = if volume.is_finite() {
@@ -853,6 +926,8 @@ impl WallpaperEngine {
             audio_volume: self.audio_volume,
             audio_muted: self.audio_muted,
             video_speed: self.video_speed,
+            video_quality: self.video_quality,
+            video_hdr_passthrough: self.video_hdr_passthrough,
         }
     }
 
@@ -1283,6 +1358,14 @@ impl WallpaperEngine {
     /// 任一失败分支均记录与原实现相同的 `error` 日志并返回 `Err`（调用方负责聚合
     /// 为 `failed` 列表或向上传播）。
     pub(crate) fn revive_terminated(&mut self, display_id: &str) -> Result<(), MirrorStarError> {
+        self.revive_renderer(display_id, "全屏终止后重启壁纸失败")
+    }
+
+    /// [`Self::revive_terminated`] 的通用实现：`reason` 用作错误日志前缀。
+    ///
+    /// 全屏恢复、HDR 直通切换重建等路径共用同一套 play → reembed → 状态同步流程，
+    /// 但日志前缀应体现真实触发原因（避免"全屏终止后"误导其它场景）。
+    fn revive_renderer(&mut self, display_id: &str, reason: &str) -> Result<(), MirrorStarError> {
         // 先通过 `get_mut().map(|r| r.play())` 得到 `Option<Result<..>>`：
         // 闭包返回 play() 的 Result，借用随 map 调用结束而释放，之后才能
         // 以 `&mut self` 调用 reembed_and_register_renderer（避免借用冲突）。
@@ -1299,23 +1382,20 @@ impl WallpaperEngine {
                         Ok(())
                     }
                     Err(e) => {
-                        tracing::error!(
-                            display_id,
-                            error = %e,
-                            "全屏终止后重启壁纸失败：重新嵌入失败"
-                        );
+                        tracing::error!(display_id, error = %e, "{}：重新嵌入失败", reason);
                         Err(e)
                     }
                 }
             }
             Some(Err(e)) => {
-                tracing::error!(display_id, error = %e, "全屏终止后重启壁纸失败");
+                tracing::error!(display_id, error = %e, "{}", reason);
                 Err(e)
             }
             None => {
-                tracing::error!(display_id, "全屏终止后重启壁纸失败：渲染器不存在");
+                tracing::error!(display_id, "{}：渲染器不存在", reason);
                 Err(MirrorStarError::DesktopIntegration(format!(
-                    "全屏终止后重启壁纸失败：渲染器不存在 ({display_id})"
+                    "{}：渲染器不存在 ({display_id})",
+                    reason
                 )))
             }
         }
@@ -1368,31 +1448,34 @@ impl WallpaperEngine {
             source,
             "检测到视频壁纸输出停滞，执行自愈（重建渲染器）"
         );
-        self.rebuild_renderer(display_id)
+        self.rebuild_renderer(display_id, "视频停滞自愈重启壁纸失败")
     }
 
     /// 重建指定显示器的渲染器（`terminate` + `revive_terminated` 的最小抽取）。
     ///
-    /// 抽取自 [`Self::heal_stalled_renderer`] 的"终止后重建"主体，供两处复用、
+    /// 抽取自 [`Self::heal_stalled_renderer`] 的"终止后重建"主体，供多处复用、
     /// 避免出现两份渲染器重建逻辑：
     /// - [`Self::heal_stalled_renderer`]：视频输出停滞自愈（先打出停滞上下文日志）；
-    /// - [`Self::heal_desktop_layer`]：桌面层自愈中渲染器窗口已被销毁的分支。
+    /// - [`Self::heal_desktop_layer`]：桌面层自愈中渲染器窗口已被销毁的分支；
+    /// - [`Self::set_hdr_passthrough`]：直通开关切换后重建正在播放的视频。
     ///
     /// 先终止：`terminate` 会置 Terminated 状态 + `ipc.quit` + `stop_process`
     /// （超时强杀）。失败不阻断——即便进程未能优雅退出，随后 `revive_terminated`
     /// 的 `play()` 仍会尝试重建；强杀兜底在 `stop_process` 内已尽力，终止失败
     /// 仅 warn 保留证据。
-    fn rebuild_renderer(&mut self, display_id: &str) -> Result<(), MirrorStarError> {
+    ///
+    /// `reason` 透传给 revive 的错误日志前缀，避免非全屏场景沿用"全屏终止后"文案。
+    fn rebuild_renderer(&mut self, display_id: &str, reason: &str) -> Result<(), MirrorStarError> {
         if let Some(renderer) = self.wallpapers.get_mut(display_id) {
             if let Err(e) = renderer.terminate() {
                 tracing::warn!(
                     display_id,
                     error = %e,
-                    "停滞自愈：终止渲染器失败，继续尝试重建"
+                    "重建渲染器：终止旧渲染器失败，继续尝试重建"
                 );
             }
         }
-        self.revive_terminated(display_id)
+        self.revive_renderer(display_id, reason)
     }
 
     /// 引擎级桌面层统一自愈入口：重初始化桌面句柄 → 修复已脱离的存活窗口 → 重建已销毁渲染器。
@@ -1554,7 +1637,7 @@ impl WallpaperEngine {
                         tracing::debug!(display_id, "暂停中，跳过重建");
                         continue;
                     }
-                    match self.rebuild_renderer(&display_id) {
+                    match self.rebuild_renderer(&display_id, "桌面层自愈重启壁纸失败") {
                         Ok(()) => healed += 1,
                         Err(e) => {
                             failed += 1;
@@ -2657,7 +2740,10 @@ pub fn construct_renderer(
                     config.audio_volume,
                     config.audio_muted,
                     config.video_speed,
+                    config.video_quality,
                 );
+                // HDR 直通标志须在 play() 前设置：启动参数在 play() 内构建。
+                renderer.set_hdr_passthrough(config.video_hdr_passthrough);
                 renderer.play()?;
                 Ok(Box::new(renderer))
             } else {
@@ -3072,6 +3158,7 @@ mod tests {
         speed_calls: Vec<f32>,
         interaction_mode_calls: Vec<bool>,
         passthrough_calls: Vec<bool>,
+        hdr_passthrough_calls: Vec<bool>,
         position_calls: Vec<(i32, i32, i32, i32)>,
         terminated: bool,
         played: bool,
@@ -3094,6 +3181,7 @@ mod tests {
                 speed_calls: Vec::new(),
                 interaction_mode_calls: Vec::new(),
                 passthrough_calls: Vec::new(),
+                hdr_passthrough_calls: Vec::new(),
                 position_calls: Vec::new(),
                 terminated: false,
                 played: false,
@@ -3185,6 +3273,13 @@ mod tests {
                 .interaction_mode_calls
                 .push(enabled);
         }
+        fn set_hdr_passthrough(&mut self, enabled: bool) {
+            self.shared
+                .lock()
+                .unwrap()
+                .hdr_passthrough_calls
+                .push(enabled);
+        }
         fn create_pause_sender(&mut self, _display_id: &str) -> Option<PauseSender> {
             self.pause_sender.take()
         }
@@ -3239,6 +3334,7 @@ mod tests {
             DEFAULT_BALANCED_KEEP_FRAMES,
             "GIF 保留帧数应为默认值"
         );
+        assert!(!engine.video_hdr_passthrough, "HDR 直通默认应为关闭");
     }
 
     // ========== has_live_wallpaper_window 测试 ==========
@@ -3401,6 +3497,7 @@ mod tests {
             config.gif_max_memory_mb,
             crate::wallpaper::gif_decode::DEFAULT_MAX_GIF_MEMORY_MB
         );
+        assert!(!config.video_hdr_passthrough, "HDR 直通默认应为关闭");
     }
 
     // ========== set_playback_settings 测试 ==========
@@ -3425,6 +3522,73 @@ mod tests {
         assert!((cfg.audio_volume - 0.3).abs() < 1e-6);
         assert!(!cfg.audio_muted);
         assert_eq!(cfg.video_speed, 1.5);
+    }
+
+    // ========== set_hdr_passthrough 测试 ==========
+
+    /// 插入一个 Mock 视频渲染器并登记 wallpaper_sources，返回共享状态句柄。
+    fn insert_mock_video(
+        engine: &mut WallpaperEngine,
+        display_id: &str,
+    ) -> Arc<Mutex<MockRendererState>> {
+        let (renderer, shared) = MockRenderer::new();
+        engine.wallpaper_sources.insert(
+            display_id.to_string(),
+            (
+                WallpaperSource::File("/test.mp4".to_string()),
+                WallpaperType::Video,
+            ),
+        );
+        engine
+            .wallpapers
+            .insert(display_id.to_string(), Box::new(renderer));
+        shared
+    }
+
+    #[test]
+    fn set_hdr_passthrough_paused_or_terminated_only_updates_flag() {
+        let mut engine = create_test_engine();
+        let paused = insert_mock_video(&mut engine, "monitor_paused");
+        paused.lock().unwrap().state = WallpaperState::Paused;
+        let terminated = insert_mock_video(&mut engine, "monitor_terminated");
+        terminated.lock().unwrap().state = WallpaperState::Terminated;
+
+        engine.set_hdr_passthrough(true);
+        assert!(engine.video_hdr_passthrough, "开关值应更新");
+
+        for shared in [&paused, &terminated] {
+            let state = shared.lock().unwrap();
+            assert_eq!(
+                state.hdr_passthrough_calls,
+                vec![true],
+                "渲染器应收到新标志"
+            );
+            assert!(!state.terminated, "Paused/Terminated 不应被终止重建");
+            assert!(!state.played, "Paused/Terminated 不应被强行播放");
+        }
+
+        // 相同值幂等：不重复下发
+        engine.set_hdr_passthrough(true);
+        assert_eq!(
+            terminated.lock().unwrap().hdr_passthrough_calls,
+            vec![true],
+            "相同开关值不应重复下发"
+        );
+    }
+
+    #[test]
+    fn set_hdr_passthrough_playing_rebuilds_video() {
+        let mut engine = create_test_engine();
+        let playing = insert_mock_video(&mut engine, "monitor_playing");
+        playing.lock().unwrap().state = WallpaperState::Playing;
+
+        engine.set_hdr_passthrough(true);
+
+        let state = playing.lock().unwrap();
+        assert_eq!(state.hdr_passthrough_calls, vec![true]);
+        assert!(state.terminated, "播放中视频应先终止后重建");
+        assert!(state.played, "播放中视频应按新参数重新 play");
+        assert_eq!(state.state, WallpaperState::Playing);
     }
 
     // ========== set_scaling_mode 测试 ==========
@@ -4930,7 +5094,7 @@ mod tests {
         // 直接写入"已进入模式"的权威状态，携带无效句柄（HWND(1)）使嵌回必然失败；
         // 此时 IsWindow 为假 → 隐藏兜底分支可能被跳过（允许），重点是不 panic 且状态被清理。
         engine.pure_mode = Some(PureModeState {
-            lifted: vec![("D1".to_string(), HWND(1 as *mut _))],
+            lifted: vec![("D1".to_string(), HWND(std::ptr::dangling_mut()))],
             arrangement: engine.arrangement(),
         });
 

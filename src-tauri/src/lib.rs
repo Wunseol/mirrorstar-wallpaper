@@ -726,6 +726,8 @@ pub fn run() {
         // 种入新建渲染器的初始播放设置（音量 / 静音 / 速度），
         // 使手动设壁纸、轮换、开机恢复等所有路径重建渲染器时沿用配置值。
         engine.set_playback_settings(config.audio.volume, config.audio.muted, config.video.speed);
+        engine.set_video_quality(config.video.quality);
+        engine.set_hdr_passthrough(config.video.hdr_passthrough);
     }
 
     // 启动配置文件监视（热重载）
@@ -942,6 +944,8 @@ pub fn run() {
                             cfg.audio.muted,
                             cfg.video.speed,
                         );
+                        engine.set_video_quality(cfg.video.quality);
+                        engine.set_hdr_passthrough(cfg.video.hdr_passthrough);
                     });
                 }));
             }

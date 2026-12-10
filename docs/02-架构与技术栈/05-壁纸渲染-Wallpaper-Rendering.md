@@ -212,11 +212,14 @@ mpv.exe --idle=yes \
   --geometry=+32000+32000 \
   --wid=<宿主 HWND> \
   --input-ipc-server=\\.\pipe\mirrorstar-mpv-{uuid} \
-  --cache=no \
-  --vd-queue-max-bytes=16777216 \
+  --cache=yes \
+  --vd-queue-enable=yes \
+  --vd-queue-max-samples=5 \
+  --vd-queue-max-secs=0.2 \
+  --vd-queue-max-bytes=201326592 \
   --ad-queue-max-bytes=4194304 \
   --demuxer-max-back-bytes=0 \
-  --cache-secs=0 \
+  --cache-secs=0.5 \
   --vd-lavc-threads=4 \
   --demuxer-readahead-secs=0.5 \
   --d3d11-flip=no \
@@ -229,16 +232,16 @@ mpv.exe --idle=yes \
 - `--wid=<宿主>`：把 mpv 的 vo 子窗口挂到本进程创建的隐藏宿主内；mpv 不产生顶层窗口（宿主随后被嵌入桌面壁纸层）
 - `--idle=yes`：初始不加载文件（配合 IPC `loadfile`，见上方竞态说明）
 - `--loop-file`：循环播放；`--hwdec=auto` + `--vo=gpu`：硬件加速
-- `--scale=ewa_lanczossharp`：高质量升采样（1080p → 4K 壁纸更锐利），作为全局默认，与缩放模式的 panscan/keepaspect 控制互不冲突
+- `--scale=ewa_lanczossharp`：均衡/画质档的高质量升采样（1080p → 4K 壁纸更锐利）；性能档为 `bicubic`。色度由 `--cscale` 按档位单独控制，与缩放模式的 panscan/keepaspect 互不冲突
 - `--border=no`：窗口矩形与客户区一致，避免嵌入后屏幕顶部/右侧不刷新（Win11 24H2 边框对齐问题）
 - `--show-in-taskbar=no`：任务栏闪现在 `--wid` 宿主架构下已从根源消除（mpv 不再创建顶层窗口），保留此参数以兼容未来版本
 - `--focus-on=never`：mpv 不抢占前台焦点，避免冷启动浮动期触发 `EVENT_SYSTEM_FOREGROUND` 被误判为真全屏
 - `--geometry=+32000+32000`：`--wid` 下位置由宿主决定（参数被忽略），保留作为非 `--wid` 回退路径的离屏防御
 - `--input-ipc-server`：暴露命名管道，供 `MpvIpcClient` 发送 mpv 原生 JSON 协议命令
 - `--window-dragging=no`：禁用 mpv 自带的窗口拖动；否则用户在视频区域按下并拖动会进入 Win32 模态移动循环，导致 mpv 命令处理停摆、退出延迟（纯净模式退出时临时覆盖窗仍置顶，表现为"壁纸可被拖动"）
-- **内存优化（5 个参数）**：`--cache=no`（禁用 demuxer 缓存，历史口径节省 ~75MB，待复测）、`--vd-queue-max-bytes=16777216`（视频解码队列上限 16MB）、`--ad-queue-max-bytes=4194304`（音频解码队列上限 4MB）、`--demuxer-max-back-bytes=0`（禁用后退缓冲）、`--cache-secs=0`（禁用时间缓存）
+- **缓存与内存限流**：`--cache=yes` + `--cache-secs=0.5`（启用 0.5s 有界 demuxer 缓存，降低循环点 seek/解码器重配间隙；2026-12 实测 1080p165Hz 下 4K60 循环间隙约 15–17ms → 13–14ms，mpv WS 约 +19MB）、默认小队列 `--vd-queue-enable=yes` + 5 帧/0.2s/192MB（4K60 保持原生 d3d11va，GPU 8.4–8.6%；深层队列会退化为 d3d11va-copy）、`--ad-queue-max-bytes=4194304`（音频解码队列上限 4MB）、`--demuxer-max-back-bytes=0`（禁用后退缓冲）
   > 注意：勿加 `--demuxer-max-bytes=0`，该参数会导致 demuxer 无法缓冲而立即 EOF 退出（桌面黑屏）。
-- **进一步限流**：`--vd-lavc-threads=4`（限制软解线程数，压低参考帧缓冲上限）、`--demuxer-readahead-secs=0.5`（前向预读窗口由默认 1s 减半）
+- **进一步限流**：`--vd-lavc-threads=4`（限制软解线程数，压低参考帧缓冲上限）、`--demuxer-readahead-secs=0.5`（配合 0.5s 缓存，压缩前向预读窗口）
 - `--config-dir=<data_root>/mpv`：重定向 mpv 配置目录，避免写穿到 `%APPDATA%\mpv`，保持数据收束到安装目录
 - `--d3d11-flip=no`：强制 bitblt 呈现模式，与 SetParent 重父化兼容，降低嵌入后 swapchain 重配置失败概率（双保险）
 - `--log-file`：mpv 日志写入数据根 `logs/mpv-<uuid>.log`，v5.2 引入用于崩溃诊断

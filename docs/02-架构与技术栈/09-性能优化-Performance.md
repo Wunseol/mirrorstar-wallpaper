@@ -259,13 +259,76 @@ GIF 帧像素预算默认 40MB（配置项 `GifConfig.max_memory_mb`，合法范
 | 新增参数 | 说明 / 预期效果 |
 |----------|----------------|
 | `--vd-lavc-threads=4` | 限制视频解码线程数。mpv 默认 0（按 CPU 核数自动上探，最多 16）；帧级多线程解码会为每条线程保留参考帧缓冲（1080p 单帧 ≈3MB、4K ≈12MB），hwdec 失败回退软解时最耗内存。固定 4：软解 1080p/4K 壁纸仍流畅，同时显著压低线程缓冲上限。`--hwdec=auto` 走硬件解码时不参与软解线程创建，无副作用、不影响画质 |
-| `--demuxer-readahead-secs=0.5` | demuxer 前向预读时间窗由默认 1s 减半。`--cache=no` 下虽无 stream 缓存层，demuxer 仍按本参数预读数据包进入其包队列；降低该值可直接压缩该队列内存。本地文件循环播放，0.5s 预读绰绰有余 |
+| `--demuxer-readahead-secs=0.5` | 配合 `--cache-secs=0.5` 的小缓存，压缩前向预读窗口。2026-12 实测 1080p165Hz 下 4K60 循环间隙约 15–17ms → 13–14ms，mpv WS 约 +19MB；默认 cache=yes 的间隙波动更大、内存更高 |
 
-既有限流参数**全部保留**：`--cache=no`、`--vd-queue-max-bytes=16777216`、`--ad-queue-max-bytes=4194304`、`--demuxer-max-back-bytes=0`、`--cache-secs=0`、`--hwdec=auto`、`--vo=gpu` 等。
+默认启用**小队列抗抖动**：`--vd-queue-enable=yes` + `--vd-queue-max-samples=5` + `--vd-queue-max-secs=0.2` + `--vd-queue-max-bytes=201326592`（192MB）。2026-12 实测：4K60 仍保持原生 `d3d11va`，GPU 8.4–8.6%、私有内存约 +10–25MB；软解 + CPU 争抢下 3 帧队列可把 5 次偶发掉帧降到 0。**深层队列（samples=50/secs=2）会退化为 `d3d11va-copy`，GPU 约 33%，禁止使用**；运行时若检测到 `hwdec-current` 含 `-copy` 会自动关闭队列。其余保留：`--ad-queue-max-bytes=4194304`、`--demuxer-max-back-bytes=0`、`--hwdec=auto`、`--vo=gpu` 等。2026-12 循环点优化将 `--cache` 由 `no` 改为 `yes`，并启用 `--cache-secs=0.5`；不再使用 `--cache-secs=0`。
 
 > **项目硬约束：禁止新增 `--demuxer-max-bytes=`**。该参数会把解复用器缓冲上限清零，导致 demuxer 无法缓冲任何数据包（`Too many packets in the demuxer packet queues: 0 packets`），mpv 立即 video EOF + `No media data to loop` 退出，桌面黑屏、壁纸设置失败。
 
 **预期效果**：降低视频壁纸软解场景的线程参考帧缓冲与 demuxer 前向预读包队列占用。实测数值待真机补测。
+
+### 视频画质档位（性能 / 均衡 / 画质）
+
+`config.toml` 的 `video.quality` 控制 mpv 缩放滤镜，默认 `balanced`：
+
+| 档位 | `--scale` | `--cscale` | 4K60 GPU* | 说明 |
+|------|-----------|------------|-----------|------|
+| `performance` | `bicubic` | `bilinear` | 9.0% | GPU 占用最低，缩放锐度最低 |
+| `balanced` | `ewa_lanczossharp` | `bicubic` | 10.6% | 默认，亮度保持高质量 |
+| `quality` | `ewa_lanczossharp` | `ewa_lanczossharp` | 16.1% | 原行为，色度也使用高质量缩放 |
+
+\* RTX 5060 / 1080p165Hz / 4K60 H.264 41Mbps，5 秒均值。4K 视频的色度面要高质量放大到 4K 再转 RGB，`cscale` 是主要 GPU 成本；1080p60 在 `performance` 档约 2.7%（原 4.1%）。
+
+设置面板切换后会通过 IPC 即时下发 `scale` / `cscale`；下次播放或重启同样按配置生效。
+
+### 视频运行时诊断（MIRRORSTAR_VIDEO_DIAG）
+
+视频渲染器默认启用 **异常诊断**：每 30s 采样一次，但**正常播放不写日志**，只有发现异常时才输出上下文与异常行。
+
+```powershell
+# 默认：异常诊断（未设置环境变量）
+# 关闭：
+$env:MIRRORSTAR_VIDEO_DIAG = '0'
+# 全量快照（排查时用）：
+$env:MIRRORSTAR_VIDEO_DIAG = '1'
+```
+
+异常时输出两条 `target=mirrorstar::video_diag` 日志：
+
+- `event=diagnostic_context`：OS/build、CPU/逻辑核、GPU、RAM、显示器分辨率/DPI、文件名、应用版本、视频编码/分辨率/帧率/码率/像素格式/音轨、scale/cache/queue/threads。
+- `event=anomaly`：异常类型、丢帧计数与相对基线增量、`hwdec-current`、`container-fps`/`display-fps`/`estimated-vf-fps`、`cadence`、`hint`。
+
+判定规则：
+
+- 首帧后 2s 的第一次采样作为基线，切换瞬间丢帧被吸收；
+- 解码/VO 丢帧需要连续两次增量 >0 才报；
+- 软解（`hwdec-current=no`）、播放中 EOF 每个视频最多报一次；
+- 同解码/VO 异常 5 分钟内不重复；
+- 帧率/刷新率不整除只在异常行中作为 `cadence=non_integer` 出现，不单独刷屏；
+- 不采集实时 GPU 负载，GPU 型号/驱动问题由用户提供 GPU-Z/PresentMon 数据。
+
+诊断线程不持有引擎锁，单属性查询超时 300ms，终止时随渲染器停止；关闭时不创建线程、不做周期性 IPC 查询。
+
+### 切换瞬间丢帧诊断（2026-12-09）
+
+视频切换（原子交换/轮换）首帧就绪后输出一次 `target=mirrorstar::video_diag`、`event=switch_drop_probe` 日志：
+
+- `baseline_*`：新 mpv 进程 loadfile 前的计数器（通常为 0）；
+- `first_frame_*`：首帧就绪时的三个计数器；
+- `stable_*`：首帧后 2s 的计数器；
+- `classification`：`none`（无增长）、`transient`（仅首帧阶段增长，稳定后不再增长）、`sustained`（稳定窗口仍增长）。
+
+`MIRRORSTAR_VIDEO_DIAG=0` 时该探针同样跳过，不产生 IPC 查询。实机 4K60→4K24 轮换探针结果为 `classification=none`（三阶段计数均为 0）。
+
+**2026-12-09 实机矩阵**（Windows 10 22H2 / RTX 5060 / 1080p165Hz / Debug 0.1.8 / d3d11va）：
+
+| 视频 | 丢帧（frame/decoder/vo） | mpv 工作集/私有 | GPU（mpv） | 循环事件间隔* |
+|------|--------------------------|-----------------|------------|---------------|
+| 4K60 H.264 41Mbps | 0 / 0 / 0 | 189 / 413 MB | 16–18% | 55–64ms |
+| 4K24 H.264 | 0 / 0 / 0 | 169 / 398 MB | 6–16% | 82–84ms |
+| 1080p60（4K60 转码，~9.7Mbps） | 0 / 0 / 0 | 124 / 187 MB | ~4% | 64–70ms |
+
+\* 通过 `observe_property time-pos` 事件间隔统计，含循环 seek 期间事件排队开销，口径与 §16 的专用 13–14ms 测量不同，仅用于本次横向对比。
 
 ## 17. 网页壁纸裁剪与环境共享评估（v17，Task 5）
 
@@ -501,7 +564,7 @@ GIF 帧像素预算默认 40MB（配置项 `GifConfig.max_memory_mb`，合法范
 | 资源点 | 上界 / 预算 | 代码来源 |
 |---|---|---|
 | 视频/网页子进程内存 | Job Object 单进程上限 `SUBPROCESS_MEMORY_LIMIT_BYTES = 2GB` | `wallpaper/subprocess_base.rs` |
-| mpv 解码内存限流 | `--cache=no`（省 ~75MB，历史口径）、`--vd-queue-max-bytes=16MB`、`--ad-queue-max-bytes=4MB`、`--demuxer-max-back-bytes=0`、`--cache-secs=0`、`--demuxer-readahead-secs=0.5`、`--vd-lavc-threads=4`；队列自适应 `max(16MB, 帧字节×3)` | `video.rs::build_mpv_args`/`probe_video_size_and_tune_queue` |
+| mpv 解码内存限流 | `--cache=yes --cache-secs=0.5`（循环间隙约 15–17ms → 13–14ms，mpv WS 约 +19MB）、默认小队列 `--vd-queue-enable=yes` + 5 帧/0.2s/192MB（保持原生 d3d11va）、`--ad-queue-max-bytes=4MB`、`--demuxer-max-back-bytes=0`、`--demuxer-readahead-secs=0.5`、`--vd-lavc-threads=4` | `video.rs::build_mpv_args` |
 | GIF 帧像素预算 | 配置层默认 `max_memory_mb = 40`（合法 10–500）；库解码层默认 `DEFAULT_MAX_GIF_MEMORY_MB = 15`；帧数上限 `.min(1000)`；单帧预取 ≤8MB | `config/settings.rs`、`gif_decode.rs` |
 | GIF 暂停保留帧 | `balanced_keep_frames = 10`（合法 1–1000）；流式窗口 `current±1` | `gif_memory.rs`、`gif_decode.rs` |
 | 网页 WebView2 限流 | `--renderer-process-limit=1`、`--js-flags=--max-old-space-size=512`、`--disk-cache-size=10485760`（10MB）、`--disable-gpu-program-cache`、`--disable-gpu-shader-disk-cache`、禁用 `MediaCache,FontCache,GpuMemDiscardable,BackForwardCache` | `mirrorstar-wp-proc/src/webview.rs` |

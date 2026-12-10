@@ -829,6 +829,11 @@ export component MainWindow inherits Window {
     in-out property <float> speed-pos: 0.2;
     in property <string> speed-text: "1.00x";
     in property <bool> audio-controls-enabled: true;
+    in property <int> video-quality-index: 1;
+    in property <[OptionItem]> video-quality-options: [];
+    in property <string> video-quality-hint: "";
+    // HDR 直通（实验开关，默认关闭）：仅 HDR 显示器且 Windows HDR 开启时使用。
+    in property <bool> hdr-passthrough: false;
     // 系统
     in property <bool> auto-start: false;
     in property <bool> pause-on-battery: false;
@@ -992,6 +997,8 @@ export component MainWindow inherits Window {
     callback scaling-selected(int);
     callback arrangement-selected(int);
     callback fullscreen-selected(int);
+    callback video-quality-selected(int);
+    callback hdr-passthrough-toggled(bool);
     callback pause-toggled();
     callback prev-requested();
     callback next-requested();
@@ -1024,8 +1031,8 @@ export component MainWindow inherits Window {
     callback open-repo();
 
     // ── 下拉浮层（单例）：展开 / 收起与选择回派，纯 UI 内部回调）────────────────
-    // id 约定：1=目标显示器、2=缩放模式、3=多屏排列、4=全屏时处置、5=采样算法，
-    // 100+i=「单元配置」第 i 行单元的激活壁纸池下拉（位于 `for` 循环内，按行号区分身份）。
+    // id 约定：1=目标显示器、2=缩放模式、3=多屏排列、4=全屏时处置、5=采样算法、
+    // 6=视频画质，100+i=「单元配置」第 i 行单元的激活壁纸池下拉（位于 `for` 循环内，按行号区分身份）。
     callback dd-toggle(id: int, x: length, y: length, w: length, index: int);
     callback dd-choose(id: int, index: int);
 
@@ -1045,6 +1052,7 @@ export component MainWindow inherits Window {
             if (id == 3) { root.dd-options = root.arrangement-options; }
             if (id == 4) { root.dd-options = root.fullscreen-options; }
             if (id == 5) { root.dd-options = root.order-options; }
+            if (id == 6) { root.dd-options = root.video-quality-options; }
             if (id >= 100) {
                 root.dd-options = root.pool-options;
                 // 固化打开时的单元 key，避免点击时按下标重新取（模型可能已替换）。
@@ -1071,6 +1079,7 @@ export component MainWindow inherits Window {
         if (id == 3) { root.arrangement-selected(index); }
         if (id == 4) { root.fullscreen-selected(index); }
         if (id == 5) { root.order-selected(index); }
+        if (id == 6) { root.video-quality-selected(index); }
         if (id >= 100) {
             // 用打开瞬间固化的 key 与选项值派发；空 key / 下标失效时丢弃本次点击。
             // 池 id 取自 `dd-options` 快照，避免池列表刷新后按实时下标取到别的池。
@@ -1769,6 +1778,22 @@ export component MainWindow inherits Window {
                         committed(v) => { kb-root.focus(); root.speed-committed(v); }
                         stepped(d) => { kb-root.focus(); root.speed-stepped(d); }
                     }
+                    Dropdown {
+                        id: 6;
+                        label: "视频画质";
+                        options: root.video-quality-options;
+                        current-index: root.video-quality-index;
+                        expanded: root.dd-open && root.dd-id == 6;
+                        open-requested(x, y, w, idx) => { kb-root.focus(); root.dd-toggle(6, x, y, w, idx); }
+                    }
+                    PanelHint { text: root.video-quality-hint; }
+                    // HDR 直通（实验）：开关默认关闭，用户需自行确认 HDR 显示器与 Windows HDR 已开启。
+                    ToggleSwitch {
+                        label: "HDR 直通（实验）";
+                        checked: root.hdr-passthrough;
+                        toggled(v) => { kb-root.focus(); root.hdr-passthrough-toggled(v); }
+                    }
+                    PanelHint { text: "仅 HDR 显示器且 Windows HDR 开启时使用；不支持时可能发灰/偏色/黑屏。"; }
 
                     // ── 系统 ──
                     SectionTitle { text: "系统"; }

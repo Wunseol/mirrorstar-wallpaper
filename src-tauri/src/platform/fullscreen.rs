@@ -767,7 +767,7 @@ fn spawn_fullscreen_review_thread() {
                 if changed {
                     reconcile_fullscreen("probe");
                 }
-                if tick % FULL_RECONCILE_EVERY_TICKS == 0 {
+                if tick.is_multiple_of(FULL_RECONCILE_EVERY_TICKS) {
                     // 2s 全量兜底：覆盖探针字段未变化但状态仍需修正的边角场景
                     reconcile_fullscreen("watchdog");
                 }
@@ -2039,9 +2039,9 @@ mod tests {
     #[test]
     fn test_last_fullscreen_records_hwnd_and_level() {
         // 验证 update_last_fullscreen_at 同时保存句柄与级别，读取一致
-        let fake = SendHwnd(windows::Win32::Foundation::HWND(
-            1 as *mut core::ffi::c_void,
-        ));
+        let fake = SendHwnd(windows::Win32::Foundation::HWND(std::ptr::dangling_mut::<
+            core::ffi::c_void,
+        >()));
         update_last_fullscreen_at(fake, FullscreenLevel::Maximized);
         {
             let g = LAST_FULLSCREEN.lock().unwrap();
@@ -2056,9 +2056,9 @@ mod tests {
     #[test]
     fn test_last_fullscreen_overwrites_level_on_reupdate() {
         // 再次记录（如降级 Maximized）会覆盖之前的级别，不残留旧值
-        let fake = SendHwnd(windows::Win32::Foundation::HWND(
-            1 as *mut core::ffi::c_void,
-        ));
+        let fake = SendHwnd(windows::Win32::Foundation::HWND(std::ptr::dangling_mut::<
+            core::ffi::c_void,
+        >()));
         update_last_fullscreen_at(fake, FullscreenLevel::TrueFullscreen);
         update_last_fullscreen_at(fake, FullscreenLevel::Maximized);
         {
@@ -2070,9 +2070,9 @@ mod tests {
     #[test]
     fn test_last_fullscreen_clear_resets_hwnd_and_level() {
         // clear_last_fullscreen_hwnd 同时清理句柄与级别
-        let fake = SendHwnd(windows::Win32::Foundation::HWND(
-            1 as *mut core::ffi::c_void,
-        ));
+        let fake = SendHwnd(windows::Win32::Foundation::HWND(std::ptr::dangling_mut::<
+            core::ffi::c_void,
+        >()));
         update_last_fullscreen_at(fake, FullscreenLevel::TrueFullscreen);
         clear_last_fullscreen_hwnd();
         let g = LAST_FULLSCREEN.lock().unwrap();

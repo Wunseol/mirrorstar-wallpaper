@@ -853,7 +853,7 @@ mod tests {
 
         let result = WpProcIpcClient::await_matching_response(1, timeout, |_remaining| {
             read_count += 1;
-            Ok(if read_count % 2 == 0 {
+            Ok(if read_count.is_multiple_of(2) {
                 // 空行（不可解析，应被跳过）
                 String::new()
             } else {

@@ -799,6 +799,10 @@ pub trait WallpaperRenderer: Send {
     fn pause_for_fullscreen(&mut self) -> Result<(), crate::MirrorStarError> {
         self.pause()
     }
+    /// 视频加载后的内容感知缩放探测；默认无操作，仅视频渲染器覆写。
+    ///
+    /// 临时接口：待内容感知画质方案稳定后，可迁回 `VideoRenderer` 固有方法。
+    fn spawn_scaler_probe(&self) {}
     /// 恢复壁纸
     fn resume(&mut self) -> Result<(), crate::MirrorStarError>;
     /// 设置壁纸窗口位置和大小
@@ -821,6 +825,13 @@ pub trait WallpaperRenderer: Send {
     fn state(&self) -> WallpaperState;
     /// 设置播放速度（0.25~4.0，仅视频壁纸有效，默认 no-op）
     fn set_speed(&mut self, _speed: f32) {}
+    /// 设置视频画质档位（仅视频壁纸有效，默认 no-op）
+    fn set_video_quality(&mut self, _quality: crate::config::settings::VideoQuality) {}
+    /// 设置 HDR 直通开关（仅视频壁纸有效，默认 no-op）。
+    ///
+    /// 渲染器只保存标志：下次 [`Self::play`] 构建 mpv 参数时生效。是否对正在播放的
+    /// 视频立即重建由引擎编排（见 `WallpaperEngine::set_hdr_passthrough`）。
+    fn set_hdr_passthrough(&mut self, _enabled: bool) {}
     /// 设置缩放模式
     fn set_scaling_mode(&mut self, _mode: ScalingMode) {}
     /// 设置鼠标穿透
