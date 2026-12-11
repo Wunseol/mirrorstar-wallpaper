@@ -388,9 +388,10 @@ pub enum Order {
 
 /// 视频画质档位（mpv 缩放滤镜组合）。
 ///
-/// 内容感知策略：性能/均衡启动时用 `bicubic`，播放后探测到 SDR 再切
-/// `spline36`；HDR 保持 `bicubic`。画质档亮度/色度始终 `ewa_lanczossharp`。
-/// 性能与均衡当前滤镜行为相同，保留两档以便后续参数分化。
+/// 性能/均衡档亮度与色度固定使用 `bicubic`；画质档固定 `ewa_lanczossharp`。
+/// 历史内容感知策略曾在 SDR 下切换到 `spline36`，但实测 `cscale=spline36`
+/// 会在视频循环点触发 1–2 帧黑屏（桌面 WorkerW 场景），已回退为 `bicubic`。
+/// 性能与均衡当前行为完全相同，保留两档用于后续低分辨率代理/转码分化。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoQuality {
@@ -406,13 +407,14 @@ pub enum VideoQuality {
 impl VideoQuality {
     /// 按视频色彩空间选择亮度/色度缩放滤镜。
     ///
-    /// - `None`（尚未探测）：使用启动默认（bicubic；画质档 ewa）；
-    /// - `Some(false)`（SDR）：性能/均衡用 spline36，画质仍 ewa；
-    /// - `Some(true)`（HDR）：性能/均衡保持 bicubic，画质仍 ewa。
+    /// - 性能/均衡：无论 SDR/HDR/未探测，均固定 `bicubic`；
+    /// - 画质：固定 `ewa_lanczossharp`。
+    ///
+    /// 不再按 SDR 切换到 `spline36`：该色度缩放路径在循环点会黑屏，
+    /// 且与 `bicubic` 的 GPU 差异在测量噪声内，没有保留价值。
     pub fn filters_for(self, is_hdr: Option<bool>) -> (&'static str, &'static str) {
         match (self, is_hdr) {
             (Self::Quality, _) => ("ewa_lanczossharp", "ewa_lanczossharp"),
-            (Self::Performance | Self::Balanced, Some(false)) => ("spline36", "spline36"),
             (Self::Performance | Self::Balanced, _) => ("bicubic", "bicubic"),
         }
     }
@@ -758,8 +760,8 @@ quality = "balanced"
             );
             assert_eq!(
                 quality.filters_for(Some(false)),
-                ("spline36", "spline36"),
-                "{quality:?} SDR 应使用 spline36"
+                ("bicubic", "bicubic"),
+                "{quality:?} SDR 应保持 bicubic（spline36 cscale 会在循环点黑屏）"
             );
         }
         for is_hdr in [None, Some(false), Some(true)] {

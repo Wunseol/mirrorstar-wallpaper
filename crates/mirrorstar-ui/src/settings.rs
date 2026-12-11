@@ -42,8 +42,8 @@ pub const ORDER_LABELS: [&str; 3] = ["顺序循环", "随机（不重复）", "�
 pub const VIDEO_QUALITIES: [&str; 3] = ["performance", "balanced", "quality"];
 pub const VIDEO_QUALITY_LABELS: [&str; 3] = ["性能", "均衡", "画质"];
 pub const VIDEO_QUALITY_HINTS: [&str; 3] = [
-    "SDR 使用 spline36、HDR 使用 bicubic；优先控制成本。",
-    "SDR 使用 spline36、HDR 使用 bicubic；兼顾画质与成本。",
+    "亮度/色度固定 bicubic；优先控制成本（当前与均衡档一致）。",
+    "亮度/色度固定 bicubic；兼顾画质与成本（当前与性能档一致）。",
     "亮度与色度均使用 EWA 高质量缩放，GPU 占用最高。",
 ];
 

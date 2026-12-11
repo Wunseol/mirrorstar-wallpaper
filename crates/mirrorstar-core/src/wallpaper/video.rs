@@ -335,6 +335,11 @@ const VD_QUEUE_MAX_SAMPLES: u32 = 5;
 const VD_QUEUE_MAX_SECS: &str = "0.2";
 const VD_QUEUE_MAX_BYTES: u64 = 192 * 1024 * 1024;
 
+/// 方案 1：循环点提前 seek 的 Lua 脚本（编译期内嵌）。
+/// 按 fps 自适应 trim（60fps 约 70ms、24fps 约 113ms）在 EOF 前回到开头，
+/// 跳过 50–83ms 的尾帧排空；不新增解码器。
+const LOOP_PRESEEK_LUA: &str = include_str!("loop_preseek.lua");
+
 /// 视频色彩空间探测结果：尚未探测。
 const HDR_STATE_UNKNOWN: u8 = 0;
 /// 视频色彩空间探测结果：SDR。
@@ -760,6 +765,12 @@ impl VideoRenderer {
         // 默认 cache=yes 反而波动更大（14–21ms）且内存更高，故使用 0.5s 上限。
         // 双缓冲可进一步接近零，但资源 2×，明确不在本方案内。
         //
+        // 2026-12-11 方案 1（循环点提前 seek）：通过内嵌 Lua 按 fps 自适应
+        // trim（60fps 约 70ms、24fps 约 113ms）在 EOF 前 seek 回 0，跳过
+        // 50–83ms 的尾帧排空；q5 队列保持不变。
+        // 实测 4K60/7.3Mbps 约 19–20ms、4K24/31Mbps 约 46ms；不是真正
+        // 零间隙，双解码器/双实例仍排除。
+        //
         // 缓存、队列与后退缓冲限流：
         // - --cache=yes：启用 demuxer 缓存，降低循环点 seek 间隙
         // - --cache-secs=0.5：限制时间维度缓存为 0.5s，避免默认缓存内存偏高
@@ -786,8 +797,9 @@ impl VideoRenderer {
             "--hwdec=auto".to_string(),
             "--vo=gpu".to_string(),
             // 画质档位：亮度/色度缩放滤镜按 GPU 成本分档。
-            // 性能/均衡先以 bicubic 启动，播放后探测到 SDR 再切 spline36；
-            // HDR 保持 bicubic。画质档固定 ewa_lanczossharp。
+            // 性能/均衡固定 bicubic；画质档固定 ewa_lanczossharp。
+            // 历史内容感知策略曾在 SDR 下切 spline36，但实测 cscale=spline36
+            // 会在循环点触发 1–2 帧黑屏（桌面 WorkerW 场景），已回退为 bicubic。
             format!("--scale={base_scale}"),
             format!("--cscale={base_cscale}"),
             // HDR peak 三档映射：性能/均衡关闭（省 GPU），画质保留逐帧峰值（auto）。
@@ -807,6 +819,7 @@ impl VideoRenderer {
             "--input-media-keys=no".to_string(),
             "--no-input-terminal".to_string(),
             "--no-terminal".to_string(),
+            // 保持 no；loop_preseek.lua 加载后设为 yes，seek 期间保留最后一帧。
             "--keep-open=no".to_string(),
             "--force-window=yes".to_string(),
             // Win11 24H2 + 新版 mpv 的边框对齐修复（Lively issue #2415 / commit 7cc4116）：
@@ -891,6 +904,29 @@ impl VideoRenderer {
         } else {
             tracing::info!(mpv_config_dir = %config_dir.display(), "mpv config-dir");
             args.push(format!("--config-dir={}", config_dir.display()));
+
+            // 方案 1（2026-12-11）：循环点提前 seek。
+            // 把内嵌 Lua 写到 config-dir，并作为 --script 传给 mpv；脚本在
+            // 按 fps 自适应 trim 在 EOF 前 seek 回 0，跳过尾帧排空，并设置 keep-open=yes
+            // 在 seek 期间保留最后一帧。--loop-file 仍保留作为兜底。
+            // 实测：4K60/7.3Mbps 约 19–20ms，4K24/31Mbps 约 46ms；
+            // 不是真正零间隙，双解码器/双实例方案仍明确排除。
+            let script_path = config_dir.join("loop_preseek.lua");
+            match std::fs::write(&script_path, LOOP_PRESEEK_LUA) {
+                Ok(()) => {
+                    tracing::info!(
+                        script = %script_path.display(),
+                        "循环点提前 seek 脚本已启用"
+                    );
+                    args.push(format!("--script={}", script_path.display()));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        err = %e,
+                        "写入循环点提前 seek 脚本失败，回退 mpv 原生循环"
+                    );
+                }
+            }
         }
 
         // 根据缩放模式设置视频缩放参数
@@ -2459,11 +2495,11 @@ impl WallpaperRenderer for VideoRenderer {
         Ok(())
     }
 
-    /// 播放后异步探测视频色彩空间，并应用内容感知缩放滤镜。
+    /// 播放后异步探测视频色彩空间与硬件解码状态。
     ///
-    /// 性能/均衡档以 bicubic 启动；探测到 SDR 后切 spline36，HDR 保持 bicubic。
-    /// 画质档固定 EWA，不参与切换；探测失败保持启动默认。切换只发生在便宜档
-    /// 之间（实测 0–1 帧丢帧），不会在播放中切到 EWA。
+    /// 性能/均衡档固定 bicubic，不再按 SDR 切换到 spline36（该色度缩放路径
+    /// 会在循环点黑屏，且与 bicubic 的 GPU 差异在测量噪声内）；画质档固定 EWA。
+    /// 探测线程仍保留：用于 HDR 诊断、队列 copy 降级检查与日志上下文。
     fn spawn_scaler_probe(&self) {
         let ipc = self.ipc.clone();
         let hdr_state = self.hdr_state.clone();
@@ -3458,6 +3494,12 @@ mod tests {
             );
         }
 
+        assert!(
+            args.iter()
+                .any(|a| a.starts_with("--script=") && a.contains("loop_preseek.lua")),
+            "循环点提前 seek 脚本参数缺失"
+        );
+
         // v10-A + 循环间隙优化：缓存与解码队列限制参数
         assert!(args.contains(&"--cache=yes".to_string()));
         // 默认小队列：5 帧 / 0.2s / 192MB，保持原生 d3d11va
@@ -3466,7 +3508,7 @@ mod tests {
         assert!(args.contains(&"--vd-queue-max-secs=0.2".to_string()));
         assert!(args.contains(&"--vd-queue-max-bytes=201326592".to_string()));
         assert!(args.contains(&"--ad-queue-max-bytes=4194304".to_string()));
-        // 画质档位默认 Balanced：启动时先用 bicubic，SDR 探测后再切 spline36
+        // 画质档位默认 Balanced：性能/均衡固定 bicubic（SDR 不再切 spline36）
         assert!(args.contains(&"--scale=bicubic".to_string()));
         assert!(args.contains(&"--cscale=bicubic".to_string()));
         // HDR peak 默认 Balanced：关闭逐帧峰值计算
