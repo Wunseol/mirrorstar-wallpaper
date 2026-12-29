@@ -81,7 +81,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, IsWindow, IsWindowVisible, ShowWindow, GA_PARENT, MONITORINFOF_PRIMARY, SW_HIDE,
+    GetAncestor, GetWindowRect, IsWindow, IsWindowVisible, ShowWindow, GA_PARENT,
+    MONITORINFOF_PRIMARY, SW_HIDE,
 };
 
 use crate::config::settings::Arrangement;
@@ -506,6 +507,63 @@ impl DesktopIntegrator {
             .insert(display_id.to_string(), (hwnd, arrangement));
     }
 
+    /// 更新全部活跃壁纸登记记录中的排列方式。
+    ///
+    /// 排列切换后 Explorer 重启 / 桌面自愈将按 `active_wallpapers` 中的 Arrangement
+    /// 重新嵌入；若不同步更新，旧排列会被重新应用，导致窗口几何回退。
+    pub(crate) fn update_active_arrangement(&mut self, arrangement: Arrangement) {
+        for entry in self.active_wallpapers.values_mut() {
+            entry.1 = arrangement;
+        }
+    }
+
+    /// 按新排列计算各活跃窗口相对宿主的子窗口矩形，并同步更新活跃记录的排列值。
+    ///
+    /// 宿主取窗口的实际父窗口（`GetAncestor(GA_PARENT)`），同时覆盖 raised desktop
+    /// （Progman / 其子 WorkerW）与旧层级 WorkerW；坐标规则与嵌入共用
+    /// [`worker_w::calculate_embed_coords`]，保证“嵌入”和“排列切换重定位”一致。
+    pub(crate) fn arrangement_window_rects(
+        &mut self,
+        windows: &[(String, HWND)],
+        arrangement: Arrangement,
+    ) -> Vec<(String, (i32, i32, i32, i32))> {
+        self.update_active_arrangement(arrangement);
+        if windows.is_empty() {
+            return Vec::new();
+        }
+        let displays = self.get_cached_displays().to_vec();
+        let mut rects = Vec::with_capacity(windows.len());
+        for (display_id, hwnd) in windows {
+            if !unsafe { IsWindow(*hwnd) }.as_bool() {
+                tracing::warn!(display_id = %display_id, "排列几何同步：窗口句柄无效，跳过");
+                continue;
+            }
+            let parent = unsafe { GetAncestor(*hwnd, GA_PARENT) };
+            if parent.is_invalid() {
+                tracing::warn!(display_id = %display_id, "排列几何同步：窗口无宿主父窗口，跳过");
+                continue;
+            }
+            let mut host_rect = RECT::default();
+            if unsafe { GetWindowRect(parent, &mut host_rect) }.is_err() {
+                tracing::warn!(display_id = %display_id, "排列几何同步：读取宿主矩形失败，跳过");
+                continue;
+            }
+            let (x, y, w, h) =
+                worker_w::calculate_embed_coords(&host_rect, display_id, arrangement, &displays);
+            if w <= 0 || h <= 0 {
+                tracing::warn!(
+                    display_id = %display_id,
+                    width = w,
+                    height = h,
+                    "排列几何同步：目标矩形无效，跳过"
+                );
+                continue;
+            }
+            rects.push((display_id.clone(), (x, y, w, h)));
+        }
+        rects
+    }
+
     /// `embed_wallpaper` / `embed_wallpaper_pending` 的公共实现。
     ///
     /// `register=true`（常规路径）嵌入成功后立即登记；`false`（原子交换 pending 路径）
@@ -558,6 +616,14 @@ impl DesktopIntegrator {
             self.cached_displays = Some((displays, std::time::Instant::now()));
         }
         self.cached_displays.as_ref().unwrap().0.as_slice()
+    }
+
+    /// 使显示器列表缓存立即失效。
+    ///
+    /// 供调度器检测到显示器拓扑变化后在重建前调用，避免嵌入/几何同步继续使用
+    /// 最多 5s 的旧拓扑缓存。
+    pub fn invalidate_display_cache(&mut self) {
+        self.cached_displays = None;
     }
 
     /// 移除指定显示器的壁纸窗口
@@ -1226,6 +1292,33 @@ mod tests {
         let integrator = DesktopIntegrator::default();
         let result = integrator.restore_original_wallpaper();
         assert!(result.is_ok(), "None 分支应返回 Ok: {:?}", result.err());
+    }
+
+    #[test]
+    fn update_active_arrangement_updates_every_entry() {
+        let mut integrator = DesktopIntegrator::default();
+        let fake = |v: isize| HWND(v as *mut std::ffi::c_void);
+        integrator
+            .active_wallpapers
+            .insert("d1".to_string(), (fake(1), Arrangement::PerMonitor));
+        integrator
+            .active_wallpapers
+            .insert("d2".to_string(), (fake(2), Arrangement::Span));
+        integrator.update_active_arrangement(Arrangement::AllSame);
+        assert!(integrator
+            .active_wallpapers
+            .values()
+            .all(|(_, arrangement)| *arrangement == Arrangement::AllSame));
+    }
+
+    #[test]
+    fn invalidate_display_cache_clears_cached_displays() {
+        let mut integrator = DesktopIntegrator {
+            cached_displays: Some((Vec::new(), std::time::Instant::now())),
+            ..Default::default()
+        };
+        integrator.invalidate_display_cache();
+        assert!(integrator.cached_displays.is_none());
     }
 
     // ── enumerate_displays 集成测试 ─────────────────────────────────────

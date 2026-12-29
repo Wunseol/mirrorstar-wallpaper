@@ -405,17 +405,17 @@ pub enum VideoQuality {
 }
 
 impl VideoQuality {
-    /// 按视频色彩空间选择亮度/色度缩放滤镜。
+    /// 按画质档位选择亮度/色度缩放滤镜（`scale` / `cscale` 的唯一来源）。
     ///
-    /// - 性能/均衡：无论 SDR/HDR/未探测，均固定 `bicubic`；
+    /// - 性能/均衡：固定 `bicubic`；
     /// - 画质：固定 `ewa_lanczossharp`。
     ///
-    /// 不再按 SDR 切换到 `spline36`：该色度缩放路径在循环点会黑屏，
+    /// 不再按 SDR/HDR 内容探测切换：`cscale=spline36` 在循环点会黑屏，
     /// 且与 `bicubic` 的 GPU 差异在测量噪声内，没有保留价值。
-    pub fn filters_for(self, is_hdr: Option<bool>) -> (&'static str, &'static str) {
-        match (self, is_hdr) {
-            (Self::Quality, _) => ("ewa_lanczossharp", "ewa_lanczossharp"),
-            (Self::Performance | Self::Balanced, _) => ("bicubic", "bicubic"),
+    pub fn filters_for(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Quality => ("ewa_lanczossharp", "ewa_lanczossharp"),
+            Self::Performance | Self::Balanced => ("bicubic", "bicubic"),
         }
     }
 
@@ -746,31 +746,19 @@ quality = "balanced"
     }
 
     #[test]
-    fn video_quality_filters_are_content_aware() {
+    fn video_quality_filters_follow_quality_tier() {
         for quality in [VideoQuality::Performance, VideoQuality::Balanced] {
             assert_eq!(
-                quality.filters_for(None),
+                quality.filters_for(),
                 ("bicubic", "bicubic"),
-                "{quality:?} 未探测时应使用启动默认"
-            );
-            assert_eq!(
-                quality.filters_for(Some(true)),
-                ("bicubic", "bicubic"),
-                "{quality:?} HDR 应保持 bicubic"
-            );
-            assert_eq!(
-                quality.filters_for(Some(false)),
-                ("bicubic", "bicubic"),
-                "{quality:?} SDR 应保持 bicubic（spline36 cscale 会在循环点黑屏）"
+                "{quality:?} 应固定 bicubic（spline36 cscale 会在循环点黑屏）"
             );
         }
-        for is_hdr in [None, Some(false), Some(true)] {
-            assert_eq!(
-                VideoQuality::Quality.filters_for(is_hdr),
-                ("ewa_lanczossharp", "ewa_lanczossharp"),
-                "画质档应始终使用 EWA"
-            );
-        }
+        assert_eq!(
+            VideoQuality::Quality.filters_for(),
+            ("ewa_lanczossharp", "ewa_lanczossharp"),
+            "画质档应始终使用 EWA"
+        );
     }
 
     #[test]

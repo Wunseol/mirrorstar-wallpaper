@@ -247,11 +247,6 @@ impl MpvIpcClient {
             tracing::info!("已断开 mpv IPC 连接: {}", self.inner.pipe_path());
         }
     }
-
-    /// 获取管道路径
-    pub fn pipe_path(&self) -> &str {
-        self.inner.pipe_path()
-    }
 }
 
 // I-007：Drop 双重 disconnect 幂等性说明
@@ -343,20 +338,6 @@ mod tests {
             "I-005: set_speed(10.0) 应返回 InvalidArgument，实际: {:?}",
             result
         );
-    }
-
-    // --- MpvIpcClient::new tests ---
-
-    #[test]
-    fn ipc_client_new_pipe_path() {
-        let client = MpvIpcClient::new("test-pipe");
-        assert_eq!(client.pipe_path(), r"\\.\pipe\test-pipe");
-    }
-
-    #[test]
-    fn ipc_client_pipe_path_accessor() {
-        let client = MpvIpcClient::new("my-mpv-socket");
-        assert_eq!(client.pipe_path(), r"\\.\pipe\my-mpv-socket");
     }
 
     // --- get_property_with_timeout：与 get_property 行为等价（未连接同错误） ---

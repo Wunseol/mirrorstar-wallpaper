@@ -34,8 +34,8 @@ const MAX_DECODE_ALLOC: u64 = 200 * 1024 * 1024;
 /// 缩略图来源决策（在解码前确定）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThumbPlan {
-    /// 解码该本地文件路径。
-    Path(String),
+    /// 存在可显示的本地文件候选（具体候选路径由调用方从条目重建）。
+    Path,
     /// Web 类型专属占位（无源文件、不参与轮换）。
     Web,
     /// 无可用图像（如视频无缩略图），改显示类型图标占位。
@@ -56,12 +56,10 @@ pub fn plan(wallpaper_type: WallpaperType, thumbnail: &str, file_path: &str) -> 
         return ThumbPlan::Web;
     }
     if !thumbnail.is_empty() {
-        return ThumbPlan::Path(thumbnail.to_string());
+        return ThumbPlan::Path;
     }
     match wallpaper_type {
-        WallpaperType::Image | WallpaperType::Gif if !file_path.is_empty() => {
-            ThumbPlan::Path(file_path.to_string())
-        }
+        WallpaperType::Image | WallpaperType::Gif if !file_path.is_empty() => ThumbPlan::Path,
         _ => ThumbPlan::TypeIcon,
     }
 }
@@ -251,18 +249,18 @@ mod tests {
     #[test]
     fn plan_prefers_thumbnail_when_present() {
         let p = plan(WallpaperType::Image, "C:/t/thumb_1.jpg", "C:/src/a.png");
-        assert_eq!(p, ThumbPlan::Path("C:/t/thumb_1.jpg".to_string()));
+        assert_eq!(p, ThumbPlan::Path);
     }
 
     #[test]
     fn plan_falls_back_to_source_for_image_and_gif_without_thumbnail() {
         assert_eq!(
             plan(WallpaperType::Image, "", "C:/src/a.png"),
-            ThumbPlan::Path("C:/src/a.png".to_string())
+            ThumbPlan::Path
         );
         assert_eq!(
             plan(WallpaperType::Gif, "", "C:/src/a.gif"),
-            ThumbPlan::Path("C:/src/a.gif".to_string())
+            ThumbPlan::Path
         );
     }
 

@@ -21,8 +21,6 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// 且在握手 JSON 中就是普通整数，两端解析结果确定。**新增能力仅可占用尚未使用的位**，
 /// 一经分配不得改变其含义（该值与线上协议绑定）。
 pub mod capability {
-    /// 空能力集。
-    pub const NONE: u32 = 0;
     /// 服务端（Tauri）支持主动推送事件（[`super::UiMessage::Event`]）。
     pub const EVENT_PUSH: u32 = 1 << 0;
     /// 支持同步请求-响应调用（[`super::UiMessage::Request`] / [`super::UiMessage::Response`]）。

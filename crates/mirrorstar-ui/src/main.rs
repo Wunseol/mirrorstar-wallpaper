@@ -576,6 +576,11 @@ fn install_handlers(
                 "config-changed" | "config-load-error" => {
                     fetch_settings_snapshot(&client_for_events, &store, &gstate, &ui_weak);
                 }
+                // 排列迁移/布局重建（`units-changed`）或显示器热插拔（`displays-changed`）：
+                // 后端单元集合可能已变化，重拉单元状态，避免单元行继续显示迁移前/默认停用状态。
+                "units-changed" | "displays-changed" => {
+                    fetch_unit_states(&client_for_events, &store, &gstate, &ui_weak);
+                }
                 // 桌面（WorkerW）状态（v16-C-007）：ok=true 恢复并刷新按钮；ok=false 启动轮询补救。
                 "desktop-status-changed" => {
                     let ok = event
@@ -1466,7 +1471,7 @@ fn card_state(store: &AppStore, wp: &WallpaperEntry) -> (i32, Vec<String>) {
     match thumbs::plan(wp.wallpaper_type, &wp.thumbnail, &wp.file_path) {
         ThumbPlan::Web => (STATE_WEB, Vec::new()),
         ThumbPlan::TypeIcon => (STATE_TYPE_ICON, Vec::new()),
-        ThumbPlan::Path(_) => {
+        ThumbPlan::Path => {
             // 有序候选：优先缩略图；静态 Image/Gif 再追加源图，供缩略图不可读时回退直载。
             let mut candidates: Vec<String> = Vec::new();
             if !wp.thumbnail.is_empty() {
@@ -2806,6 +2811,16 @@ fn fetch_pools_units(
         ui_weak,
         apply_pools_value,
     );
+    fetch_unit_states(client, store, gstate, ui_weak);
+}
+
+/// 仅重拉调度单元状态（排列切换/显示器拓扑变化后调用，避免重拉整份设置快照）。
+fn fetch_unit_states(
+    client: &Arc<UiClient>,
+    store: &Arc<Mutex<AppStore>>,
+    gstate: &Arc<Mutex<GridUiState>>,
+    ui_weak: &slint::Weak<MainWindow>,
+) {
     fetch_snapshot(
         client,
         "get_unit_states",

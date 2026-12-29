@@ -145,18 +145,20 @@ enum Arrangement { PerMonitor, AllSame, Span }
 
 | 多屏排列 | 调度单元 | 物理 apply 分发 | 资源成本 |
 |---|---|---|---|
-| `PerMonitor` | N 个（每屏独立池/游标） | 1 屏 = 1 次原子交换 | 1 渲染器/屏 |
+| `PerMonitor` | N 个（每屏独立池/游标） | 1 屏 = 1 次原子交换；排列切换重定位每屏窗口 | 1 渲染器/屏 |
 | `AllSame` | 1 个（全体同图） | 1 张壁纸 → 每屏各应用一次（**逐屏原子交换**） | N 渲染器 |
-| `Span` | 1 个（跨屏贯通） | 设计目标 1 个跨屏渲染器（实际逐屏原子交换，见 §8.5） | 设计目标 1（实际 N） |
+| `Span` | 1 个（跨屏贯通） | 设计目标 1 个跨屏渲染器（实际逐屏原子交换，见 §8.5）；排列切换时 N 个活跃窗口全部重定位为宿主全尺寸 | 设计目标 1（实际 N） |
 
 **结论**：资源成本 =（解析 1 次）＋（物理 apply N 次；当前 PerMonitor/AllSame/Span 均为 N，Span 的单跨屏渲染器/1 次 apply 仍为设计目标）。"启动一次设置"指**一次解析**，物理分发量由多屏排列决定（DR-12）。
 
 **"同步随机 / 跨屏去重"不再是独立需求**——AllSame/Span 作为单一调度单元，天然全体同图、天然一池一致（DR-2）。
 
 **编排切换迁移（DR-22）**：
-- `PerMonitor → AllSame/Span`：保留主屏单元，合并/丢弃其他屏状态到 `all`。
-- `AllSame/Span → PerMonitor`：从 `all` 分发到各屏，游标/袋重建。
+- `PerMonitor → AllSame/Span`：优先保留主屏单元；主屏无当前壁纸时回退取首个有当前壁纸的显示器单元，合并到 `all`。
+- `AllSame/Span → PerMonitor`：把 `all` 单元的 `current_wallpaper_id` / `active_pool` / `order_cursor` / `bag_remaining` / `enabled` 分发到**每个** live 显示器单元。
 - 切换时游标/袋失效重建，当前壁纸尽量保留。
+- 排列切换（`rebuild_for_layout`）在按单元 apply 当前壁纸后，会对**全部活跃 WorkerW 渲染器**执行几何同步（复用 `worker_w::calculate_embed_coords` 的宿主相对坐标；Span = 宿主全尺寸，AllSame/PerMonitor = 显示器矩形减宿主原点），即使壁纸来源/缩放相同（`same_target` 短路）也必须重新定位；同时更新 `active_wallpapers` 的 `Arrangement`，保证 Explorer 重启/桌面自愈按新排列回嵌。
+- 排列切换完成后调度器发出 `units-changed`，显示器拓扑变化发出 `displays-changed`；UI 收到后重拉 `get_unit_states`，状态栏“单元=”只统计当前排列 live 单元（不含历史孤儿单元）。
 
 > 注：`AllSame` 换图为顺序逐屏 N 次原子交换，换图窗口期各屏存在瞬时 新/旧 混杂，属**已知接受项**（DR-39）。
 
@@ -554,7 +556,7 @@ prev_wallpaper(key?)                                                  # 回退�
 - 复用 `wallpaper-state-changed`（状态刷新）。
 - 新增 `wallpaper-rotated { key, wallpaper_id }`（DR-30），供 UI 高亮当前壁纸。
 - 显示器热插拔：`displays-changed`（3s 轮询，集合真变化才发射）。
-- 上述事件与其余壳侧事件共 14 个，由 `ui_process::bridge::FORWARDED_EVENTS` 统一转发给 UI 子进程。
+- 上述事件与其余壳侧事件共 15 个（含 `units-changed`），由 `ui_process::bridge::FORWARDED_EVENTS` 统一转发给 UI 子进程。
 - AllSame 多屏会 emit N 个状态事件，UI 合并去重。
 
 ### UI 元素（原生 UI 子进程 `mirrorstar-ui`）

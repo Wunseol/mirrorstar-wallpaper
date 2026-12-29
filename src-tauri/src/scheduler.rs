@@ -441,6 +441,13 @@ async fn run_loop(
         }
         if arr_changed {
             rebuild_for_layout(&handle, &layout, &app).await;
+            // 布局/单元迁移已完成：通知 UI 重新拉取单元状态，避免继续显示迁移前快照。
+            if let Err(e) = app.emit("units-changed", ()) {
+                tracing::warn!(
+                    error = %e,
+                    "推送 units-changed 事件失败（UI 侧单元状态可能滞后）"
+                );
+            }
         }
 
         // 暂停抑制（Layer 2，DR-9）：pause_reasons 非空 → 不安排定时轮换。
@@ -532,6 +539,12 @@ async fn run_loop(
                 let current_ids = display_ids(&displays);
                 if display_set_changed(&known_display_ids, &current_ids) {
                     known_display_ids = current_ids;
+                    // 拓扑变化：先失效 DesktopIntegrator 的 5s 显示器缓存，确保随后
+                    // reconcile/重建/嵌入使用最新显示器列表而非旧缓存。
+                    {
+                        let mut desktop = handle.desktop.lock().unwrap_or_else(|e| e.into_inner());
+                        desktop.invalidate_display_cache();
+                    }
                     // 热插拔发生在 `tokio::select!` 等待期，循环顶部的 reconcile 用的是
                     // 旧显示器集 → 此处 layout 已过期。重建前必须按新显示器集重新对账，
                     // 否则 `rebuild_for_layout` 无法关闭已拔出显示器的渲染器（残留 / 可能
@@ -609,38 +622,68 @@ fn rotation_interval(cfg: &AppConfig) -> Duration {
 
 // ── 启动对账（DR-34）与单元对齐 ─────────────────────────────────────────────
 
-/// DR-22：计算编排切换时"来源单元 → 目标单元"的迁移对（纯函数，供单测）。
+/// DR-22：计算编排切换时"来源单元 → 目标单元"的迁移对列表（纯函数，供单测）。
 ///
-/// 返回 `(src_key, dst_key)`；`None` = 无需迁移。仅当跨编排形态（AllSame/Span ↔
-/// PerMonitor）或主屏 id 变化时才迁移，避免 current / active_pool / 游标丢失导致
-/// 开机从池重选而非延续上次壁纸。
-fn resolve_migration(
+/// - `AllSame/Span → PerMonitor`：`all` 分发到**所有** live 显示器单元（DR-22
+///   "从 all 分发到各屏，游标/袋重建"）；
+/// - `PerMonitor → AllSame/Span`：主屏单元 → `all`（主屏无 current 时由
+///   [`choose_merge_source`] 在调用侧回退到首个有壁纸的屏）；
+/// - `PerMonitor → PerMonitor`：主屏变化时 old primary → new primary；
+/// - 其余：无迁移。
+fn resolve_migrations(
     prev_arrangement: Arrangement,
     arrangement: Arrangement,
     prev_primary: Option<&str>,
     new_primary: Option<&str>,
+    live_keys: &[String],
     had_all_unit: bool,
-) -> Option<(String, String)> {
+) -> Vec<(String, String)> {
     match (prev_arrangement, arrangement) {
-        // all → 主屏单元
         (Arrangement::AllSame | Arrangement::Span, Arrangement::PerMonitor) => {
-            if had_all_unit {
-                prev_primary.map(|pk| (layout::ALL_UNIT_KEY.to_string(), pk.to_string()))
-            } else {
-                None
+            if !had_all_unit {
+                return Vec::new();
             }
+            let mut targets: Vec<String> = live_keys
+                .iter()
+                .filter(|key| key.as_str() != layout::ALL_UNIT_KEY)
+                .cloned()
+                .collect();
+            targets.sort();
+            targets.dedup();
+            targets
+                .into_iter()
+                .map(|dst| (layout::ALL_UNIT_KEY.to_string(), dst))
+                .collect()
         }
-        // 主屏 → all
-        (Arrangement::PerMonitor, Arrangement::AllSame | Arrangement::Span) => {
-            prev_primary.map(|pk| (pk.to_string(), layout::ALL_UNIT_KEY.to_string()))
-        }
-        // 主屏变化：old primary → new primary
+        (Arrangement::PerMonitor, Arrangement::AllSame | Arrangement::Span) => prev_primary
+            .map(|pk| vec![(pk.to_string(), layout::ALL_UNIT_KEY.to_string())])
+            .unwrap_or_default(),
         (Arrangement::PerMonitor, Arrangement::PerMonitor) => match (prev_primary, new_primary) {
-            (Some(old), Some(new)) if old != new => Some((old.to_string(), new.to_string())),
-            _ => None,
+            (Some(old), Some(new)) if old != new => vec![(old.to_string(), new.to_string())],
+            _ => Vec::new(),
         },
-        _ => None,
+        _ => Vec::new(),
     }
+}
+
+/// 每屏独立 → 全局排列时选择合并来源：主屏优先，主屏无当前壁纸时回退到首个有
+/// 当前壁纸的 live 显示器单元（按 key 排序保证确定性）。
+fn choose_merge_source(
+    primary: Option<&str>,
+    prev_live_keys: &[String],
+    has_current: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if let Some(primary_key) = primary {
+        if has_current(primary_key) {
+            return Some(primary_key.to_string());
+        }
+    }
+    let mut keys: Vec<&String> = prev_live_keys
+        .iter()
+        .filter(|key| key.as_str() != layout::ALL_UNIT_KEY && has_current(key))
+        .collect();
+    keys.sort();
+    keys.first().map(|key| (*key).as_str().to_string())
 }
 
 /// 按当前排列枚举显示器，经布局域 `layout::plan` 建立 / 对齐单元映射；清理引用已删
@@ -657,6 +700,7 @@ fn reconcile_and_align(
     let mut changed = false;
     let prev_arrangement = layout.arrangement;
     let prev_primary = layout.primary.clone();
+    let prev_live_keys: Vec<String> = layout.unit_displays.keys().cloned().collect();
     let had_all_unit = layout.unit_displays.contains_key(layout::ALL_UNIT_KEY);
 
     let displays = {
@@ -675,35 +719,54 @@ fn reconcile_and_align(
     // 已删壁纸引用（DR-34）。
     let mut play = handle.playback.lock().unwrap_or_else(|e| e.into_inner());
     let cm = &handle.config_manager;
-    let live_keys: Vec<String> = layout.unit_displays.keys().cloned().collect();
-    for k in live_keys {
-        if !play.units.contains_key(&k) {
+    let mut live_keys: Vec<String> = layout.unit_displays.keys().cloned().collect();
+    live_keys.sort();
+    for k in &live_keys {
+        if !play.units.contains_key(k) {
             changed = true;
         }
-        play.ensure_unit(k);
+        play.ensure_unit(k.clone());
     }
 
-    // DR-22：编排切换时迁移主屏 / all 单元状态到目标单元，避免 current 丢失导致
-    // 开机从池重选而非延续。source → dst 迁移 current / active_pool / order_cursor / enabled。
-    let migration = resolve_migration(
+    // DR-22：编排切换时迁移单元状态，避免 current 丢失导致开机从池重选而非延续。
+    // `PerMonitor → global` 优先主屏；主屏无 current 时回退首个有 current 的屏。
+    let mut migrations = resolve_migrations(
         prev_arrangement,
         arrangement,
         prev_primary.as_deref(),
         layout.primary.as_deref(),
+        &live_keys,
         had_all_unit,
     );
-    if let Some((src_key, dst_key)) = migration {
-        if src_key != dst_key {
-            changed = true;
-            if let Some(src) = play.units.get(&src_key).cloned() {
-                if let Some(dst) = play.units.get_mut(&dst_key) {
-                    dst.current_wallpaper_id = src.current_wallpaper_id.clone();
-                    dst.active_pool = src.active_pool.clone();
-                    dst.order_cursor = src.order_cursor.clone();
-                    dst.bag_remaining = src.bag_remaining.clone();
-                    dst.enabled = src.enabled;
-                }
-            }
+    if prev_arrangement == Arrangement::PerMonitor
+        && matches!(arrangement, Arrangement::AllSame | Arrangement::Span)
+    {
+        let has_current = |key: &str| {
+            play.units
+                .get(key)
+                .and_then(|unit| unit.current_wallpaper_id.as_ref())
+                .is_some()
+        };
+        if let Some(better) =
+            choose_merge_source(prev_primary.as_deref(), &prev_live_keys, has_current)
+        {
+            migrations = vec![(better, layout::ALL_UNIT_KEY.to_string())];
+        }
+    }
+    for (src_key, dst_key) in migrations {
+        if src_key == dst_key {
+            continue;
+        }
+        changed = true;
+        let Some(src) = play.units.get(&src_key).cloned() else {
+            continue;
+        };
+        if let Some(dst) = play.units.get_mut(&dst_key) {
+            dst.current_wallpaper_id = src.current_wallpaper_id.clone();
+            dst.active_pool = src.active_pool.clone();
+            dst.order_cursor = src.order_cursor.clone();
+            dst.bag_remaining = src.bag_remaining.clone();
+            dst.enabled = src.enabled;
         }
     }
 
@@ -1163,6 +1226,11 @@ async fn rebuild_for_layout(
         )
         .await;
     }
+
+    // `same_target` 短路只比较来源/类型/缩放，不包含排列与窗口几何；排列变化后必须
+    // 对所有活跃窗口（含被 apply 跳过的屏）按新排列重新定位，否则 Span 残留/无法切出。
+    let mut engine = handle.engine.lock().await;
+    engine.sync_arrangement_geometry();
 }
 
 // ── 轮换执行 ───────────────────────────────────────────────────────────────
@@ -1786,105 +1854,153 @@ mod tests {
         assert_eq!(plan_pool_apply(&c, Some("a")), PoolApplyPlan::Sample);
     }
 
-    // ── resolve_migration（DR-22 编排切换迁移）────────────────────────────
+    // ── resolve_migrations / choose_merge_source（DR-22 编排切换迁移）──────
+
+    fn keys(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
 
     #[test]
-    fn migration_all_same_to_per_monitor_moves_to_primary() {
-        // all → 主屏单元
+    fn migration_all_same_to_per_monitor_distributes_to_all_live_displays() {
+        // all → 所有 live 显示器单元（按 key 排序，含主屏与次屏）
         assert_eq!(
-            resolve_migration(
+            resolve_migrations(
                 Arrangement::AllSame,
                 Arrangement::PerMonitor,
                 Some("m1"),
                 Some("m1"),
+                &keys(&["m2", "m1"]),
                 true
             ),
-            Some((layout::ALL_UNIT_KEY.to_string(), "m1".to_string()))
+            vec![
+                (layout::ALL_UNIT_KEY.to_string(), "m1".to_string()),
+                (layout::ALL_UNIT_KEY.to_string(), "m2".to_string()),
+            ]
         );
     }
 
     #[test]
-    fn migration_all_same_to_per_monitor_no_primary_no_move() {
-        // had_all_unit 为 false → 无迁移
+    fn migration_span_to_per_monitor_distributes_too() {
         assert_eq!(
-            resolve_migration(
-                Arrangement::AllSame,
+            resolve_migrations(
+                Arrangement::Span,
                 Arrangement::PerMonitor,
                 Some("m1"),
                 Some("m1"),
-                false
+                &keys(&["m1", "m2", "m3"]),
+                true
             ),
-            None
+            vec![
+                (layout::ALL_UNIT_KEY.to_string(), "m1".to_string()),
+                (layout::ALL_UNIT_KEY.to_string(), "m2".to_string()),
+                (layout::ALL_UNIT_KEY.to_string(), "m3".to_string()),
+            ]
         );
+    }
+
+    #[test]
+    fn migration_all_same_to_per_monitor_without_all_unit_no_migration() {
+        assert!(resolve_migrations(
+            Arrangement::AllSame,
+            Arrangement::PerMonitor,
+            Some("m1"),
+            Some("m1"),
+            &keys(&["m1", "m2"]),
+            false
+        )
+        .is_empty());
     }
 
     #[test]
     fn migration_per_monitor_to_all_same_moves_to_all() {
         // 主屏 → all
         assert_eq!(
-            resolve_migration(
+            resolve_migrations(
                 Arrangement::PerMonitor,
                 Arrangement::Span,
                 Some("m2"),
-                None,
+                Some("m2"),
+                &keys(&[layout::ALL_UNIT_KEY]),
                 false
             ),
-            Some(("m2".to_string(), layout::ALL_UNIT_KEY.to_string()))
+            vec![("m2".to_string(), layout::ALL_UNIT_KEY.to_string())]
         );
     }
 
     #[test]
     fn migration_primary_change_within_per_monitor() {
-        // 主屏由 m1 变为 m2 → 迁移 m1→m2
         assert_eq!(
-            resolve_migration(
+            resolve_migrations(
                 Arrangement::PerMonitor,
                 Arrangement::PerMonitor,
                 Some("m1"),
                 Some("m2"),
+                &keys(&["m1", "m2"]),
                 false
             ),
-            Some(("m1".to_string(), "m2".to_string()))
+            vec![("m1".to_string(), "m2".to_string())]
         );
     }
 
     #[test]
     fn migration_same_primary_no_move() {
-        assert_eq!(
-            resolve_migration(
-                Arrangement::PerMonitor,
-                Arrangement::PerMonitor,
-                Some("m1"),
-                Some("m1"),
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            resolve_migration(
-                Arrangement::PerMonitor,
-                Arrangement::PerMonitor,
-                None,
-                None,
-                false
-            ),
-            None
-        );
+        assert!(resolve_migrations(
+            Arrangement::PerMonitor,
+            Arrangement::PerMonitor,
+            Some("m1"),
+            Some("m1"),
+            &keys(&["m1", "m2"]),
+            false
+        )
+        .is_empty());
+        assert!(resolve_migrations(
+            Arrangement::PerMonitor,
+            Arrangement::PerMonitor,
+            None,
+            None,
+            &keys(&["m1", "m2"]),
+            false
+        )
+        .is_empty());
     }
 
     #[test]
     fn migration_span_to_span_never_moves() {
-        // 同形态（Span → Span）无迁移
+        assert!(resolve_migrations(
+            Arrangement::Span,
+            Arrangement::Span,
+            Some("m1"),
+            Some("m1"),
+            &keys(&[layout::ALL_UNIT_KEY]),
+            true
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn merge_source_prefers_primary_when_it_has_current() {
+        let prev = keys(&["m1", "m2"]);
+        let has = |k: &str| k == "m1" || k == "m2";
         assert_eq!(
-            resolve_migration(
-                Arrangement::Span,
-                Arrangement::Span,
-                Some("m1"),
-                Some("m1"),
-                true
-            ),
-            None
+            choose_merge_source(Some("m2"), &prev, has),
+            Some("m2".to_string())
         );
+    }
+
+    #[test]
+    fn merge_source_falls_back_to_first_non_empty_display() {
+        let prev = keys(&["m2", "m1", "m3"]);
+        let has = |k: &str| k == "m3" || k == "m1";
+        assert_eq!(
+            choose_merge_source(Some("m2"), &prev, has),
+            Some("m1".to_string())
+        );
+    }
+
+    #[test]
+    fn merge_source_none_when_no_display_has_current() {
+        let prev = keys(&["m1", "m2"]);
+        assert_eq!(choose_merge_source(Some("m1"), &prev, |_| false), None);
     }
 
     // ── scrub_unit_refs（DR-34 引用失效清理）──────────────────────────────

@@ -1172,6 +1172,10 @@ impl AppStore {
         let Some(rotation) = &self.rotation else {
             return "（未加载）".to_string();
         };
+        // 只统计当前排列的 live 单元；playback 中保留的历史孤儿单元（已拔屏/旧排列）
+        // 不应计入用户可见的“单元=”数量。
+        let live_unit_count =
+            settings::unit_keys_for_arrangement(self.arrangement(), &self.displays).len();
         format!(
             "{} · 间隔={} 分钟 · 顺序={} · 开机推进={} · 单元={}",
             if rotation.enabled {
@@ -1182,7 +1186,7 @@ impl AppStore {
             rotation.interval_minutes,
             settings::order_label(rotation.order),
             if rotation.on_boot { "开" } else { "关" },
-            self.units.len(),
+            live_unit_count,
         )
     }
 
@@ -1798,6 +1802,47 @@ mod tests {
         assert_eq!(rows[0].key, "all");
         assert_eq!(rows[0].pool_index, 0, "无状态时回填'全部壁纸池'");
         assert!(!rows[0].enabled);
+    }
+
+    #[test]
+    fn rotation_summary_counts_only_live_units() {
+        let mut store = AppStore::default();
+        store.apply_displays(vec![
+            display("d1", "显示器 1", true),
+            display("d2", "显示器 2", false),
+        ]);
+        store.apply_arrangement(Arrangement::PerMonitor);
+        let rotation: RotationConfig =
+            serde_json::from_value(json!({ "enabled": true, "interval_minutes": 10 }))
+                .expect("rotation config deserializes");
+        store.apply_rotation(rotation);
+        // 含历史孤儿单元 "all"；PerMonitor 下只应统计 d1/d2 两个 live 单元
+        store.apply_unit_states(vec![
+            UnitStateView {
+                key: "d1".into(),
+                active_pool: None,
+                enabled: true,
+            },
+            UnitStateView {
+                key: "d2".into(),
+                active_pool: None,
+                enabled: true,
+            },
+            UnitStateView {
+                key: "all".into(),
+                active_pool: None,
+                enabled: true,
+            },
+        ]);
+        let summary = store.view().rotation_summary;
+        assert!(
+            summary.contains("单元=2"),
+            "PerMonitor 应只计两个 live 单元: {summary}"
+        );
+
+        store.apply_arrangement(Arrangement::Span);
+        let summary = store.view().rotation_summary;
+        assert!(summary.contains("单元=1"), "Span 应只计全局单元: {summary}");
     }
 
     #[test]

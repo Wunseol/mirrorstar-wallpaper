@@ -17,6 +17,14 @@
 //! - 退出编排校验：模式退出瞬间的强一致兜底（用户此刻正在看着壁纸）；
 //! - 常驻看护：覆盖模式外的长时运行（用户没盯着看时冻结，也会被静默自愈）。
 //!
+//! # 异常退出（`Terminated`）自愈
+//!
+//! 子进程异常退出（mpv / wp-proc 崩溃或被外部结束）后渲染器 `state()` 为 `Terminated`
+//! （SD-07）：它不再出现在探针快照中（`probe_playing_videos` 只收 `Playing`），也不会
+//! 触发停滞判定。故在取锁后的同一轮直接按 [`WallpaperEngine::terminated_renderer_ids`]
+//! 识别并 `heal_terminated_renderer` 重建；与停滞自愈共用 60s 冷却、暂停位图 / 纯模式 /
+//! 换槽 / 退出中跳过条件（全屏终止等有意终止因暂停位图非空而跳过）。
+//!
 //! # 判据与"确认采样"（消除周期混叠误报）
 //!
 //! 单周期的停滞判据是"`time-pos` 未前进且未暂停"（[`video_playback_stalled`]）。它存在
@@ -193,6 +201,36 @@ fn watch_once(
         if !guard.pause_reasons_snapshot().is_empty() {
             tracing::debug!("存活看护：存在暂停原因，跳过本轮（保持基线不变）");
             return None;
+        }
+        // SD-07：子进程异常退出（state()==Terminated）属确定死亡，直接重建（无需二次
+        // 确认）；失败同样进入冷却，避免每 5s 重启风暴。有意终止（全屏等）由上方暂停
+        // 位图跳过；换槽 / 纯模式 / 退出中由上方守卫跳过。
+        if !crate::state::SHUTDOWN_DONE.load(Ordering::Acquire) {
+            let dead_ids = guard.terminated_renderer_ids();
+            if !dead_ids.is_empty() {
+                let now = Instant::now();
+                for display_id in dead_ids {
+                    if !heal_allowed(last_heal(&display_id), now, HEAL_COOLDOWN) {
+                        tracing::warn!(
+                            display_id,
+                            "存活看护：渲染器处于 Terminated，但处于自愈冷却期内，跳过自愈"
+                        );
+                        continue;
+                    }
+                    record_heal(&display_id, now);
+                    match guard.heal_terminated_renderer(&display_id) {
+                        Ok(()) => tracing::info!(
+                            display_id,
+                            "存活看护：渲染器异常退出（Terminated），已重建恢复"
+                        ),
+                        Err(e) => tracing::warn!(
+                            display_id,
+                            error = %e,
+                            "存活看护：Terminated 渲染器重建失败（仅记录，不阻断）"
+                        ),
+                    }
+                }
+            }
         }
         // 采样：仅 `state() == Playing` 且探针可用的视频渲染器（display_id 升序）
         guard.probe_playing_videos()

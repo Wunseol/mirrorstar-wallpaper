@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use mirrorstar_core::layout::ALL_UNIT_KEY;
-use mirrorstar_core::{Arrangement, ConfigManager, ScalingMode, WallpaperSource, WallpaperType};
+use mirrorstar_core::{
+    Arrangement, ConfigManager, PauseReason, ScalingMode, WallpaperSource, WallpaperType,
+};
 use tauri::{Emitter, State};
 
 use crate::state::AppState;
@@ -888,6 +890,62 @@ fn unit_key_for_display(arrangement: Arrangement, display_id: &str) -> String {
     }
 }
 
+/// 解析 `"all"` 广播目标：当前枚举到的全部显示器优先；仅当拓扑枚举为空时才回退
+/// 活跃显示器 / 单一解析结果。结果排序去重，保证设置顺序确定。
+fn resolve_broadcast_targets(
+    connected_ids: Vec<String>,
+    active_ids: Vec<String>,
+    fallback: Option<String>,
+) -> Vec<String> {
+    let mut targets = if connected_ids.is_empty() {
+        active_ids
+    } else {
+        connected_ids
+    };
+    if targets.is_empty() {
+        if let Some(id) = fallback {
+            if !id.is_empty() {
+                targets.push(id);
+            }
+        }
+    }
+    targets.retain(|id| !id.is_empty());
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+/// 全局排列（AllSame / Span）下聚合各活跃显示器状态。
+///
+/// 优先级：任一屏 Playing → Playing（暂停键语义为准）；否则任一屏 Paused →
+/// Paused；否则 Initializing；最后 Terminated；无任何活跃渲染器返回 None。
+/// 避免只取 HashMap 第一个活跃显示器导致多屏状态不一致时按钮显示任意屏状态。
+fn aggregate_wallpaper_state(
+    states: impl IntoIterator<Item = mirrorstar_core::WallpaperState>,
+) -> Option<mirrorstar_core::WallpaperState> {
+    use mirrorstar_core::WallpaperState;
+    let mut paused = false;
+    let mut initializing = false;
+    let mut terminated = false;
+    for state in states {
+        match state {
+            WallpaperState::Playing => return Some(WallpaperState::Playing),
+            WallpaperState::Paused => paused = true,
+            WallpaperState::Initializing => initializing = true,
+            WallpaperState::Terminated => terminated = true,
+        }
+    }
+    if paused {
+        Some(WallpaperState::Paused)
+    } else if initializing {
+        Some(WallpaperState::Initializing)
+    } else if terminated {
+        Some(WallpaperState::Terminated)
+    } else {
+        None
+    }
+}
+
 /// 枚举显示器并解析系统主屏 id：优先标记 `is_primary` 的显示器，否则首个显示器。
 ///
 /// 枚举为空（无法判定）时返回 `None`。仅读取 `desktop` 锁，不获取 engine 锁。
@@ -942,25 +1000,31 @@ pub async fn set_wallpaper(
     // SEC-001: 从 config 读取后重新校验路径，防配置篡改指向任意文件
     validate_wallpaper_file_path(&entry.file_path).await?;
 
-    // 特殊键 "all"：对全部活跃显示器逐个设置（广播语义，`all_same` / `span` 排列下
-    // UI 传 `"all"`）。目标取活跃显示器；无活跃显示器时回退到单一默认解析，
-    // 保持"首次在跨屏排列下设为壁纸"的既有行为（避免静默 no-op）。
+    // 特殊键 "all"：对当前枚举到的全部显示器逐个设置（广播语义，`all_same` / `span`
+    // 排列下 UI 传 `"all"`）。不能只取活跃渲染器：首次在跨屏排列下设壁纸、或某屏渲染器
+    // 缺失时，活跃列表为空/不完整，只设置单屏会造成多屏不同步。
+    // 仅在显示器拓扑枚举为空时才回退活跃列表 / 单一解析结果。
     // 逐个串行执行：每个显示器独立 acquire「设置中」guard，单个失败记录 warn 并继续，
     // 最终返回首错（与 `set_scaling_mode_for_all` 的失败语义一致）。
     if display_id.as_deref() == Some("all") {
-        let mut targets = {
-            let engine = state.wallpaper_engine.lock().await;
-            let mut ids = engine.active_display_ids();
-            if ids.is_empty() {
-                let fallback = engine.resolve_display_id(entry.display_id.clone());
-                if !fallback.is_empty() {
-                    ids.push(fallback);
-                }
-            }
-            ids
+        let connected_ids: Vec<String> = {
+            let desktop = state.desktop.lock().unwrap_or_else(|e| e.into_inner());
+            desktop
+                .enumerate_displays()
+                .into_iter()
+                .map(|d| d.id)
+                .collect()
         };
-        targets.sort();
-        targets.dedup();
+        let (active_ids, fallback) = if connected_ids.is_empty() {
+            let engine = state.wallpaper_engine.lock().await;
+            (
+                engine.active_display_ids(),
+                Some(engine.resolve_display_id(entry.display_id.clone())),
+            )
+        } else {
+            (Vec::new(), None)
+        };
+        let targets = resolve_broadcast_targets(connected_ids, active_ids, fallback);
 
         // 编排在循环外读一次即可（Arrangement 为 Copy，循环内复用，避免反复取 config 锁）。
         let arrangement = state.config_manager.get_config().arrangement;
@@ -1168,6 +1232,36 @@ pub async fn resume_wallpaper(
     state: State<'_, AppState>,
     display_id: Option<String>,
 ) -> Result<(), mirrorstar_core::MirrorStarError> {
+    // SD-50：托盘暂停（TRAY 位）与 UI「恢复」是两套入口。若 TRAY 位仍置位，UI 恢复
+    // 视为解除托盘暂停：清位并在位图清空时恢复全部显示器（托盘暂停本就是全局的，
+    // 不能只恢复单个 display_id）；同步托盘菜单文本/状态并唤醒调度器重算 deadline。
+    // 否则 TRAY 位永久残留 → 定时轮换停摆、全屏暂停失效、托盘文本错位。
+    // 若仍存在其他暂停原因（全屏 / 电池），resume_all_fast 只清 TRAY 位不发 Resume，
+    // 保持其余原因的暂停语义（不在此处强行恢复目标屏）。
+    let tray_resume = {
+        let mut engine = state.wallpaper_engine.lock().await;
+        if engine.pause_reasons_snapshot().contains(PauseReason::TRAY) {
+            Some(engine.resume_all_fast(PauseReason::TRAY)?)
+        } else {
+            None
+        }
+    };
+    if let Some(failed) = tray_resume {
+        if failed.is_empty() {
+            crate::state::sync_tray_pause_ui(&state, false);
+            state.scheduler.wake.notify_waiters();
+        } else {
+            // resume_all_fast 失败已回置 TRAY 位：托盘状态保持暂停，与位图一致
+            crate::state::sync_tray_pause_ui(&state, true);
+            tracing::warn!(
+                failed_count = failed.len(),
+                failed = ?failed,
+                "UI 恢复解除托盘暂停部分失败，保持托盘暂停状态"
+            );
+        }
+        return Ok(());
+    }
+
     // 获取 engine 锁后调用快速路径方法（原生壁纸无 sender 时返回 Ok(false)）
     // 状态变更 emit 由全局订阅任务统一处理（详见 lib.rs setup 闭包）
     //
@@ -1274,6 +1368,18 @@ pub async fn get_wallpaper_state(
 ) -> Result<Option<mirrorstar_core::WallpaperState>, mirrorstar_core::MirrorStarError> {
     // 获取 engine 锁后调用快速路径方法读取共享状态
     let engine = state.wallpaper_engine.lock().await;
+    let explicit_display = display_id.as_deref().filter(|id| !id.is_empty());
+    let arrangement = state.config_manager.get_config().arrangement;
+    // 全局编排下多屏共用同一壁纸状态语义：无显式 display_id 时聚合全部活跃屏，
+    // 避免 HashMap 迭代顺序任取一屏导致按钮/摘要与实际不一致。
+    if explicit_display.is_none() && matches!(arrangement, Arrangement::AllSame | Arrangement::Span)
+    {
+        let states = engine
+            .active_display_ids()
+            .into_iter()
+            .filter_map(|id| engine.get_wallpaper_state_fast(&id));
+        return Ok(aggregate_wallpaper_state(states));
+    }
     // FE-001: display_id 为 None 或空串时回退到第一个活跃壁纸的 display_id
     let display = resolve_display_id(display_id, &engine);
     Ok(engine.get_wallpaper_state_fast(&display))
@@ -1600,6 +1706,69 @@ mod tests {
         assert_eq!(
             unit_key_for_display(Arrangement::Span, "DISPLAY2"),
             ALL_UNIT_KEY.to_string()
+        );
+    }
+
+    #[test]
+    fn broadcast_targets_cover_all_connected_displays_even_without_active() {
+        let targets = resolve_broadcast_targets(
+            vec!["d2".into(), "d1".into()],
+            vec![],
+            Some("fallback".into()),
+        );
+        assert_eq!(targets, vec!["d1".to_string(), "d2".to_string()]);
+    }
+
+    #[test]
+    fn broadcast_targets_include_missing_renderer_display() {
+        // 活跃列表只有 d1（d2 渲染器缺失），仍应覆盖拓扑中的 d1/d2。
+        let targets =
+            resolve_broadcast_targets(vec!["d1".into(), "d2".into()], vec!["d1".into()], None);
+        assert_eq!(targets, vec!["d1".to_string(), "d2".to_string()]);
+    }
+
+    #[test]
+    fn broadcast_targets_fallback_when_topology_empty() {
+        let targets = resolve_broadcast_targets(vec![], vec!["d1".into()], Some("d2".into()));
+        assert_eq!(targets, vec!["d1".to_string()]);
+        let targets = resolve_broadcast_targets(vec![], vec![], Some("d2".into()));
+        assert_eq!(targets, vec!["d2".to_string()]);
+        assert!(resolve_broadcast_targets(vec![], vec![], Some(String::new())).is_empty());
+    }
+
+    #[test]
+    fn aggregate_wallpaper_state_prefers_playing_then_paused_then_initializing() {
+        use mirrorstar_core::WallpaperState;
+        assert_eq!(
+            aggregate_wallpaper_state(vec![
+                WallpaperState::Paused,
+                WallpaperState::Playing,
+                WallpaperState::Terminated,
+            ]),
+            Some(WallpaperState::Playing)
+        );
+        assert_eq!(
+            aggregate_wallpaper_state(vec![
+                WallpaperState::Terminated,
+                WallpaperState::Paused,
+                WallpaperState::Initializing,
+            ]),
+            Some(WallpaperState::Paused)
+        );
+        assert_eq!(
+            aggregate_wallpaper_state(vec![
+                WallpaperState::Terminated,
+                WallpaperState::Initializing,
+            ]),
+            Some(WallpaperState::Initializing)
+        );
+        assert_eq!(
+            aggregate_wallpaper_state(vec![WallpaperState::Terminated]),
+            Some(WallpaperState::Terminated)
+        );
+        assert_eq!(
+            aggregate_wallpaper_state(Vec::<WallpaperState>::new()),
+            None
         );
     }
 

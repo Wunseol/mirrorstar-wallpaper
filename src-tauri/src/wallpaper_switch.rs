@@ -29,7 +29,7 @@ use std::time::Duration;
 use crate::commands::wallpaper::{ComGuard, DisplaySettingGuard};
 use mirrorstar_core::config::ConfigManager;
 use mirrorstar_core::wallpaper::manager::{
-    construct_renderer, determine_wallpaper_mode, WallpaperMode,
+    construct_renderer, determine_wallpaper_mode_with_workerw_override, WallpaperMode,
 };
 use mirrorstar_core::{
     build_new_renderer, wait_new_ready, AtomicSwapPrepare, BuildOutcome, MirrorStarError,
@@ -179,12 +179,15 @@ pub(crate) async fn switch_wallpaper(
     };
 
     // 同目标短路：来源/类型与缩放模式都一致 → 不重建、不闪烁。
-    {
+    // 多屏下静态图片强制走 WorkerW：单屏 Native ↔ 多屏 WorkerW 模式变化由
+    // `same_target` 一并判定（模式不一致不会短路）。
+    let force_workerw_for_static = {
         let eng = engine.lock().await;
         if eng.same_target(display_id, source, wallpaper_type, scaling_mode) {
             return Ok(SwitchOutcome::Skipped);
         }
-    }
+        eng.prefer_workerw_for_static()
+    };
 
     // Web 冷启动（WebView2 5-15s）提示：放在 guard + 同目标短路之后，避免
     // Busy / 重复点击当前壁纸时闪出无意义的加载提示。
@@ -207,7 +210,11 @@ pub(crate) async fn switch_wallpaper(
         }
     }
 
-    let mode = determine_wallpaper_mode(source, wallpaper_type);
+    let mode = determine_wallpaper_mode_with_workerw_override(
+        source,
+        wallpaper_type,
+        force_workerw_for_static,
+    );
     let route = decide_route(
         mode,
         wallpaper_type,

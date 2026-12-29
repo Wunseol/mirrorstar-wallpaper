@@ -67,7 +67,7 @@
 | FR-001 | 视频壁纸播放 | P0 | 支持通过外部 mpv.exe 子进程播放 MP4/AVI/MKV/WebM/MOV/FLV 等常见视频格式作为动态壁纸，支持硬件加速解码（mpv `--hwdec=auto`）与循环播放（`--loop-file`）。mpv.exe 通过命名管道（`\\.\pipe\mirrorstar-mpv-*`）接收 mpv 原生 JSON IPC 命令控制（含 `set_speed`） |
 | FR-002 | GIF 壁纸播放 | P0 | 支持播放 GIF 动图作为动态壁纸，循环播放（GDI + WM_TIMER 驱动）。含 **4 种内存管理策略**：Aggressive（激进释放）/ Balanced（平衡，默认）/ Performance（性能优先）/ Adaptive（自适应）；并对尚未解码/空像素帧派生后台预取线程解码当前帧附近帧（单帧像素数据 > 8MB 时跳过预取、回退同步解码） |
 | FR-003 | 网页壁纸渲染 | P0 | 仅支持本地 `.html`/`.htm` 文件添加；`--wp-proc` 同 exe 双入口承载 WebView2（`crates/mirrorstar-wp-proc` 为库 crate，独立进程，崩溃隔离不变）；主进程经命名管道 `\\.\pipe\mirrorstar-wp-*` 通信；远程 http/https 默认拒绝（`ALLOWED_REMOTE_DOMAINS` 默认为空，仅 `localhost`/`127.0.0.1` 放行，SEC-005）；URL 输入当前未实现 |
-| FR-004 | 静态图片壁纸 | P0 | 支持设置 `jpg/jpeg/png/bmp/webp/tif/tiff/ico` 等静态图片为壁纸。其中 `jpg/jpeg/png/bmp/tif/tiff/dib` 使用 Windows 原生壁纸 API（`SystemParametersInfoW` + 注册表，含"先备份后修改、失败回滚"事务语义），零资源占用；WebP/ICO 不被原生 API 支持，回退到 WorkerW 渲染路径（GDI 绘制）。注：`.dib` 虽被原生 API 支持，但当前不在添加入口识别列表，无法添加 |
+| FR-004 | 静态图片壁纸 | P0 | 支持设置 `jpg/jpeg/png/bmp/webp/tif/tiff/ico` 等静态图片为壁纸。其中 `jpg/jpeg/png/bmp/tif/tiff/dib` 在**单显示器**下使用 Windows 原生壁纸 API（`SystemParametersInfoW` + 注册表，含"先备份后修改、失败回滚"事务语义），零资源占用；**多显示器**下因原生 API 与清除均为整机全局操作、无法按屏独立，统一下沉到 WorkerW 渲染路径（GDI 绘制）；WebP/ICO 始终走 WorkerW。注：`.dib` 虽被原生 API 支持，但当前不在添加入口识别列表，无法添加 |
 | FR-005 | 壁纸切换 | P0 | 支持在已添加的壁纸之间切换（含同显示器 Native ↔ WorkerW 模式切换）。手动“设为壁纸”与调度器轮换换图共用原子交换（`prepare_atomic_swap` → 锁外构建 → `embed_atomic_into` → `wait_new_ready` → `commit_atomic_swap`），旧壁纸保持显示直到新壁纸首帧就绪，失败时旧壁纸保留并可直接重试；Native 目标、Web 目标、纯净壁纸模式活跃时回退“先关旧、后建新”三阶段（`set_wallpaper`）。Native → WorkerW 时旧系统壁纸延迟到新窗嵌入后再清除 |
 | FR-006 | 壁纸删除 | P1 | 支持从壁纸库中移除壁纸，命令层提供 `delete_file` 参数（`true`=同时删除库内托管副本、`false`=仅移除库条目）。删除时若壁纸正在运行，先 `close_wallpaper_by_path` 关闭；缩略图无论 `delete_file` 与否都回收；`delete_file=true` 且通过 data_dir 边界校验时删除的是**库内托管副本**（`data_root/wallpapers/{id}/...`），添加时已复制外部文件，用户原始外部文件不会被删除。当前主窗口删除确认只提供“删除（`delete_file=true`，移除条目并删除托管副本）”与“取消”，未暴露“仅从库中移除”选项 |
 | FR-007 | 壁纸信息显示 | P2 | 🔧 **部分实现**：后端 `get_wallpapers` 返回 `file_size`；未采集分辨率/时长；卡片 UI 只显示类型、名称、"当前"标记与操作按钮，不显示文件大小/分辨率 |
@@ -77,7 +77,7 @@
 
 | 需求 ID | 需求名称 | 优先级 | 描述 |
 |---------|----------|--------|------|
-| FR-008 | WorkerW 桌面嵌入 | P0 | 将壁纸窗口嵌入 Windows 桌面层，使壁纸显示在桌面图标下方。Win11 raised desktop 下实际为 Progman 的 layered 子窗口（以 `SHELLDLL_DefView` 为锚点），旧层级回退 `SetParent(WorkerW)`。仅动态壁纸（视频/GIF/网页）与不支持原生 API 的静态图片需要嵌入；jpg/jpeg/png/bmp/tif/tiff/dib 静态壁纸使用 Windows 原生 API，无需 WorkerW |
+| FR-008 | WorkerW 桌面嵌入 | P0 | 将壁纸窗口嵌入 Windows 桌面层，使壁纸显示在桌面图标下方。Win11 raised desktop 下实际为 Progman 的 layered 子窗口（以 `SHELLDLL_DefView` 为锚点），旧层级回退 `SetParent(WorkerW)`。动态壁纸（视频/GIF/网页）与多显示器下的静态图片需要嵌入；仅单显示器下 jpg/jpeg/png/bmp/tif/tiff/dib 静态壁纸使用 Windows 原生 API，无需 WorkerW |
 | FR-009 | 壁纸窗口定位 | P0 | 壁纸窗口精确定位到桌面工作区，覆盖整个桌面背景区域。WorkerW 异步初始化（后台线程），不阻塞启动流程 |
 | FR-010 | 桌面图标交互 | P0 | 壁纸运行时，桌面图标仍可正常点击、选择、拖动 |
 | FR-035 | Explorer 重启检测 | P1 | 检测 Windows Explorer 重启、WorkerW/Progman 销毁、会话解锁、睡眠恢复等桌面层变化事件，自动重初始化桌面句柄并重新嵌入存活壁纸窗口（`try_heal_desktop_layer`，销毁类事件 1s 去抖）；`workerw_check.rs` 每 300s（5 分钟）兜底检测桌面句柄有效性 |
@@ -89,7 +89,7 @@
 |---------|----------|--------|------|
 | FR-011 | 多显示器识别 | P0 | 自动检测并列出系统中所有连接的显示器（`enumerate_displays`，带 5s TTL 缓存） |
 | FR-012 | 独立壁纸设置 | P0 | 支持为每个显示器独立设置不同的壁纸 |
-| FR-013 | 显示器热插拔 | P1 | **已实现**：调度器 `src-tauri/src/scheduler.rs` 每 3 秒轮询检测显示器集合变化（`display_set_changed`，顺序无关、同值短路）并发出 `displays-changed` 事件、重建布局；GDI 渲染器处理 `WM_DISPLAYCHANGE` 重新查询实际屏幕尺寸并调整壁纸窗口定位（`gdi_base.rs` / `invalidate_screen_size_cache`）。UI 侧同步：`src-tauri/src/ui_process/bridge.rs::FORWARDED_EVENTS`（14 个事件）**已含** `displays-changed`，UI 进程（`crates/mirrorstar-ui/src/store.rs::apply_event`）收到后刷新显示器选择卡列表、清理已消失显示器的缩放记忆（保留 `"all"` 键）并收敛失效的当前选择；转发断链已修复并经注入式端到端验证 |
+| FR-013 | 显示器热插拔 | P1 | **已实现**：调度器 `src-tauri/src/scheduler.rs` 每 3 秒轮询检测显示器集合变化（`display_set_changed`，顺序无关、同值短路）并发出 `displays-changed` 事件、重建布局；GDI 渲染器处理 `WM_DISPLAYCHANGE` 重新查询实际屏幕尺寸并调整壁纸窗口定位（`gdi_base.rs` / `invalidate_screen_size_cache`）。UI 侧同步：`src-tauri/src/ui_process/bridge.rs::FORWARDED_EVENTS`（15 个事件）**已含** `displays-changed` 与 `units-changed`，UI 进程（`crates/mirrorstar-ui/src/store.rs::apply_event`）收到后刷新显示器选择卡列表、清理已消失显示器的缩放记忆（保留 `"all"` 键）并收敛失效的当前选择；转发断链已修复并经注入式端到端验证 |
 | FR-014 | 跨显示器壁纸 | P2 | **已实现（逐屏串行 apply）**：通过 `Arrangement::Span`（跨屏合并，UI 标签"跨屏合并"，唯一全局单元 `all`）把同一壁纸应用到所有显示器；当前 `scheduler::apply_wallpaper_to_unit` 对单元覆盖的显示器逐个 apply（N 渲染器），单个跨屏渲染器 / 1 次 apply 为设计目标，尚未落地。相关排列见 FR-046 |
 
 ### 5.4 暂停与恢复

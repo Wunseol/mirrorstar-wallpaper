@@ -116,7 +116,7 @@ pub type Result<T> = std::result::Result<T, MirrorStarError>;
 
 ### 3.1 子进程退出监听
 
-MirrorStar **不实现**子进程/渲染线程的异常退出自动重启（respawn）。当前只有单一的退出监听器：
+MirrorStar **不实现**退出监听线程内的直接 respawn。当前只有单一的退出监听器；异常退出时同步死亡态并交由 `liveness_watchdog` 下一轮（≤5s）受控重建（见 §3.4）：
 
 - 实现位置：`crates/mirrorstar-core/src/wallpaper/mod.rs:195-293` 的 `spawn_proc_exit_monitor`（线程名 `mirrorstar-proc-monitor`）。
 - 调用方：视频/网页渲染器共用 `SubprocessRenderer::spawn_exit_monitor`（`subprocess_base.rs:337`），分别传入 mpv / wp-proc 的异常退出日志文案。
@@ -134,7 +134,7 @@ flowchart TD
     E --> F[调用回调：读取 shared_state.state]
     F --> G{state == Terminated?}
     G -->|是，预期终止| H[不更新状态、不通知<br/>debug 记录监听线程退出]
-    G -->|否，异常退出| I[warn 记录 abnormal_exit_msg<br/>shared_state.state = Terminated]
+    G -->|否，异常退出| I[warn 记录 abnormal_exit_msg<br/>abnormal_exit 置位（state()=Terminated / hwnd()=None）<br/>shared_state.state = Terminated]
     I --> J[PauseSender::notify_state_changed]
     J --> K[全局广播 → 壳层 emit wallpaper-state-changed]
     H --> L[结束监听]
@@ -143,17 +143,17 @@ flowchart TD
 
 上图的判断要点：
 
-- `spawn_proc_exit_monitor`（`wallpaper/mod.rs:195-293`）是**唯一**的子进程退出监听器，无重试循环；**无独立看门狗进程**。子进程异常退出**不自动 respawn**。
-- 状态判定看 `shared_state.state` 是否为 `Terminated`（预期终止），**不看 exit_code**；异常退出时写入 `Terminated` 并通过 `PauseSender::notify_state_changed` 通知，壳层转发为 `wallpaper-state-changed` 事件刷新 UI。
-- 进程内另有 `liveness_watchdog`（5s 采样 / 1.3s 确认 / 60s 冷却）做视频停滞自愈，见 §3.4；桌面层自愈见 §3.5。
+- `spawn_proc_exit_monitor`（`wallpaper/mod.rs:195-293`）是**唯一**的子进程退出监听器，无重试循环；**无独立看门狗进程**。退出监听线程不直接 respawn。
+- 状态判定看 `shared_state.state` 是否为 `Terminated`（预期终止），**不看 exit_code**；异常退出时置位 `abnormal_exit`（渲染器 `state()` 呈现 `Terminated`、`hwnd()` 返回 `None`，`set_state` 写回非终止态时复位）、写入共享状态 `Terminated` 并通过 `PauseSender::notify_state_changed` 通知，壳层转发为 `wallpaper-state-changed` 事件刷新 UI。
+- 进程内另有 `liveness_watchdog`（5s 采样 / 1.3s 确认 / 60s 冷却）做视频停滞自愈，并在同一轮识别 `Terminated` 渲染器经 `heal_terminated_renderer` 重建（异常退出自动恢复），见 §3.4；桌面层自愈见 §3.5。
 
 ### 3.3 恢复策略现状
 
-> **重要说明**：异常崩溃的自动重启（respawn）**未实现**，处于观察中。不存在"重新 spawn 子进程 3 次""重启 GIF 渲染线程 3 次""连续崩溃(3 次/分钟)放弃恢复并切换静态壁纸"等自动重启/重试流程。全屏 `terminate` 后的子进程由 `resume_all_fast` / 后台复查线程重建，不属于异常崩溃 respawn；`liveness_watchdog` 的视频停滞重建与桌面层自愈的渲染器重建是**受控自愈**，也不属于异常崩溃 respawn。
+> **重要说明**：退出监听线程内不做直接 respawn；异常崩溃后的自动恢复统一由 `liveness_watchdog` 承担（`terminated_renderer_ids` → `heal_terminated_renderer`，与停滞自愈共用 60s 冷却、暂停位图 / 纯模式 / 换槽 / 退出中跳过条件）。不存在"重新 spawn 子进程 3 次""重启 GIF 渲染线程 3 次""连续崩溃(3 次/分钟)放弃恢复并切换静态壁纸"等重试流程。全屏 `terminate` 后的子进程由 `resume_all_fast` / 后台复查线程重建，不属于异常崩溃恢复；`liveness_watchdog` 的视频停滞重建、异常退出重建与桌面层自愈的渲染器重建均为**受控自愈**。
 
 | 场景        | 现状                          | 后续方向      |
 | ---------- | --------------------------- | --------- |
-| 子进程异常退出  | 仅监听并更新状态为 Terminated，通知前端；**不自动 respawn**    | 自动重启（respawn）待评估，处于观察中 |
+| 子进程异常退出  | 退出监听同步死亡态（`Terminated` / 无窗口）并通知前端；`liveness_watchdog` 下一轮（≤5s）经 `heal_terminated_renderer` 重建（60s 冷却，暂停/纯模式/换槽/退出中跳过）；`same_target` 对已终止 / 窗口失效的渲染器不短路 | 观察重建频率与冷却是否足够 |
 | 主进程崩溃    | 操作系统自动回收子进程（父子进程关系），**无独立看门狗进程**；进程内 `liveness_watchdog` 仅做视频停滞自愈（5s 采样 / 1.3s 确认 / 60s 冷却）；mpv / wp-proc 子进程退出统一由 `spawn_proc_exit_monitor` 感知 | - |
 | 视频输出停滞（进程未退出） | `liveness_watchdog` 确认两段采样均钉住后 `heal_stalled_renderer` → `rebuild_renderer`（terminate + revive），单屏 60s 冷却 | 观察误判率，必要时调整确认区间 |
 | 桌面层窗口被销毁（Explorer 重启 / 解锁 / 唤醒） | 事件驱动 + 300s 兜底 `heal_desktop_layer`：重初始化桌面句柄、重嵌脱离窗口、重建已销毁渲染器（暂停中不重建） | - |
@@ -171,6 +171,7 @@ flowchart TD
 - 判据：连续两段采样的 `time-pos` 均未前进且未暂停（`video_playback_stalled`），才判定停滞。
 - 跳过条件（任一命中即本轮不动作且**不更新采样基线**）：应用退出清理已开始（`SHUTDOWN_DONE`）、纯净壁纸模式、轮换原子交换中、`pause_reasons` 非空、engine 锁忙（`try_lock`）；纯净模式/原子交换在锁外前置判定与锁内复核各判一次，收口 TOCTOU。
 - 自愈：仅对确认停滞的显示器逐屏调用 `heal_stalled_renderer`（内部 `rebuild_renderer` = `terminate` + `revive_terminated`）；单屏失败仅 warn，不阻断其他屏。
+- 异常退出自愈（SD-07）：同一轮取锁后若 `terminated_renderer_ids()` 非空（子进程崩溃 / 被外部结束，`state() == Terminated`），无需二次确认直接逐屏 `heal_terminated_renderer`（`rebuild_renderer`）；失败同样进入 60s 冷却避免重启风暴；全屏终止等有意终止因暂停位图非空而跳过。
 - 锁与阻塞：采样/自愈在 `spawn_blocking` 内，engine 锁用 `try_lock`；确认采样的 1.3s `sleep` 在**锁外**，避免长时间占锁。
 
 ### 3.5 桌面层自愈

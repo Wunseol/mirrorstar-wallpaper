@@ -327,11 +327,6 @@ impl WpProcIpcClient {
             tracing::info!("已断开 wp-proc IPC 连接: {}", self.inner.pipe_path());
         }
     }
-
-    /// 获取管道路径
-    pub fn pipe_path(&self) -> &str {
-        self.inner.pipe_path()
-    }
 }
 
 // I-007：Drop 双重 disconnect 幂等性说明
@@ -565,20 +560,6 @@ mod tests {
         assert_eq!(resp.request_id, 2);
         assert_eq!(resp.status, ResponseStatus::Error);
         assert_eq!(resp.error, None);
-    }
-
-    // --- WpProcIpcClient::new tests ---
-
-    #[test]
-    fn ipc_client_new_pipe_path() {
-        let client = WpProcIpcClient::new("test-pipe");
-        assert_eq!(client.pipe_path(), r"\\.\pipe\test-pipe");
-    }
-
-    #[test]
-    fn ipc_client_pipe_path_accessor() {
-        let client = WpProcIpcClient::new("my-wp-proc-socket");
-        assert_eq!(client.pipe_path(), r"\\.\pipe\my-wp-proc-socket");
     }
 
     // ── I04: send_command_with_timeout 超时机制测试 ──────────────────────────

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
@@ -152,92 +153,6 @@ fn probe_audio_track(ipc: &Arc<std::sync::Mutex<Option<MpvIpcClient>>>) -> Probe
     }
 }
 
-/// 轮询 mpv `video-params`，返回 `(gamma, primaries)`。
-///
-/// `file-loaded` 触发时 `video-params/gamma` 可能仍为空（实测约 0.5s 后才可用），
-/// 因此轮询而不是查询一次；超时或始终为 `auto`/空值时返回 `None`，调用方保持
-/// 启动默认滤镜，避免把未知色彩空间误判为 SDR。
-fn poll_video_color_params(ipc: &Arc<Mutex<Option<MpvIpcClient>>>) -> Option<(String, String)> {
-    const COLOR_PROBE_TIMEOUT_MS: u64 = 2000;
-    const COLOR_PROBE_POLL_MS: u64 = 100;
-    const PROPERTY_TIMEOUT_MS: u64 = 300;
-
-    let start = Instant::now();
-    loop {
-        let (gamma, primaries) = {
-            let mut guard = ipc.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_mut() {
-                Some(client) => {
-                    let params = client
-                        .get_property_with_timeout(
-                            "video-params",
-                            Duration::from_millis(PROPERTY_TIMEOUT_MS),
-                        )
-                        .ok();
-                    let read = |key: &str| {
-                        params
-                            .as_ref()
-                            .and_then(|v| v.get(key))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    };
-                    (read("gamma"), read("primaries"))
-                }
-                None => (None, None),
-            }
-        };
-
-        if let Some(gamma) = gamma {
-            let normalized = gamma.trim().to_ascii_lowercase();
-            if !normalized.is_empty() && normalized != "auto" && normalized != "unknown" {
-                return Some((gamma, primaries.unwrap_or_default()));
-            }
-        }
-
-        if start.elapsed().as_millis() >= COLOR_PROBE_TIMEOUT_MS as u128 {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(COLOR_PROBE_POLL_MS));
-    }
-}
-
-/// 查询当前 mpv 的亮度/色度缩放滤镜，用于避免重复下发相同值触发重建。
-fn read_scaler_filters(ipc: &Arc<Mutex<Option<MpvIpcClient>>>) -> (Option<String>, Option<String>) {
-    let mut guard = ipc.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_mut() {
-        Some(client) => {
-            let mut read = |name: &str| {
-                client
-                    .get_property_with_timeout(name, Duration::from_millis(300))
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_string))
-            };
-            (read("scale"), read("cscale"))
-        }
-        None => (None, None),
-    }
-}
-
-/// 通过 IPC 应用亮度/色度缩放滤镜；失败仅告警，不阻塞播放。
-fn apply_scaler_filters(ipc: &Arc<Mutex<Option<MpvIpcClient>>>, scale: &str, cscale: &str) -> bool {
-    let mut guard = ipc.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_mut() {
-        Some(client) => {
-            let mut ok = true;
-            if let Err(e) = client.set_property("scale", scale) {
-                tracing::warn!(error = %e, scale, "应用亮度缩放滤镜失败");
-                ok = false;
-            }
-            if let Err(e) = client.set_property("cscale", cscale) {
-                tracing::warn!(error = %e, cscale, "应用色度缩放滤镜失败");
-                ok = false;
-            }
-            ok
-        }
-        None => false,
-    }
-}
-
 /// 会话晚注册的兜底延迟：重试窗口耗尽后再等一次，覆盖 4K / 冷盘慢启动。
 const AUDIO_SESSION_LATE_RETRY_MS: u64 = 2000;
 
@@ -335,52 +250,91 @@ const VD_QUEUE_MAX_SAMPLES: u32 = 5;
 const VD_QUEUE_MAX_SECS: &str = "0.2";
 const VD_QUEUE_MAX_BYTES: u64 = 192 * 1024 * 1024;
 
+/// 解复用缓存时长（秒）：`--cache-secs` 与诊断上下文共用。
+const CACHE_SECS: f64 = 0.5;
+/// 前向预读时长（秒）：`--demuxer-readahead-secs` 与诊断上下文共用。
+const READAHEAD_SECS: f64 = 0.5;
+/// 视频软解线程上限：`--vd-lavc-threads` 与诊断上下文共用（仅硬解失败回退软解时生效）。
+const SOFT_DECODE_THREADS: u32 = 4;
+/// 音频解码队列上限（字节）：`--ad-queue-max-bytes` 与诊断上下文共用。
+const AD_QUEUE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 /// 方案 1：循环点提前 seek 的 Lua 脚本（编译期内嵌）。
 /// 按 fps 自适应 trim（60fps 约 70ms、24fps 约 113ms）在 EOF 前回到开头，
 /// 跳过 50–83ms 的尾帧排空；不新增解码器。
 const LOOP_PRESEEK_LUA: &str = include_str!("loop_preseek.lua");
+/// 循环点提前 seek 脚本文件名（位于 mpv config-dir 下）。
+const LOOP_PRESEEK_SCRIPT_NAME: &str = "loop_preseek.lua";
 
-/// 视频色彩空间探测结果：尚未探测。
-const HDR_STATE_UNKNOWN: u8 = 0;
-/// 视频色彩空间探测结果：SDR。
-const HDR_STATE_SDR: u8 = 1;
-/// 视频色彩空间探测结果：HDR（PQ / HLG）。
-const HDR_STATE_HDR: u8 = 2;
-
-/// 画质档位 → 原子编码。
-fn quality_to_code(quality: VideoQuality) -> u8 {
-    match quality {
-        VideoQuality::Performance => 0,
-        VideoQuality::Balanced => 1,
-        VideoQuality::Quality => 2,
-    }
-}
-
-/// 原子编码 → 画质档位；未知值回退均衡。
-fn quality_from_code(code: u8) -> VideoQuality {
-    match code {
-        0 => VideoQuality::Performance,
-        2 => VideoQuality::Quality,
-        _ => VideoQuality::Balanced,
-    }
-}
-
-/// 原子状态 → `Option<bool>`；`None` 表示尚未探测。
-fn hdr_state_to_option(state: u8) -> Option<bool> {
-    match state {
-        HDR_STATE_SDR => Some(false),
-        HDR_STATE_HDR => Some(true),
-        _ => None,
-    }
-}
-
-/// 根据 mpv `video-params/gamma` 判断是否 HDR。
+/// 物化 `loop_preseek.lua` 到 `config_dir`，返回脚本路径。
 ///
-/// mpv 对 HDR10/PQ 报 `pq`，对 HLG 报 `hlg`；SDR 常见 `srgb` / `bt.1886`。
-/// 未知值一律按 SDR 之外的保守路径处理（调用方保持 bicubic）。
-fn is_hdr_gamma(gamma: &str) -> bool {
-    let g = gamma.trim().to_ascii_lowercase();
-    g == "pq" || g == "hlg" || g.contains("2084") || g == "arib-std-b67"
+/// 目标文件已存在且内容与 [`LOOP_PRESEEK_LUA`] 一致时直接复用，不重写、不截断；
+/// 缺失或内容不一致时写入同目录唯一临时文件后原子替换（避免其它线程/进程看到空文件
+/// 或半截脚本），任何失败路径都会清理临时文件并返回错误供调用方降级。
+fn materialize_loop_preseek_script(config_dir: &Path) -> std::io::Result<std::path::PathBuf> {
+    // 进程内串行化：避免并发线程在 Windows 上互相替换同一目标文件（共享冲突），
+    // 后到线程直接命中内容一致复用；跨进程一致性仍由原子 rename 保证。
+    static MATERIALIZE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = MATERIALIZE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let target = config_dir.join(LOOP_PRESEEK_SCRIPT_NAME);
+    if let Ok(existing) = std::fs::read(&target) {
+        if existing == LOOP_PRESEEK_LUA.as_bytes() {
+            return Ok(target);
+        }
+    }
+    std::fs::create_dir_all(config_dir)?;
+    // 同目录唯一临时文件：进程号 + 进程内递增序号，并发物化互不覆盖。
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = config_dir.join(format!(
+        "{LOOP_PRESEEK_SCRIPT_NAME}.tmp-{}-{}",
+        std::process::id(),
+        seq
+    ));
+    let write_result = std::fs::File::create(&tmp)
+        .and_then(|mut file| file.write_all(LOOP_PRESEEK_LUA.as_bytes()));
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(target)
+}
+
+/// 追加 `--config-dir` 与循环点提前 seek 脚本参数；失败时告警并省略对应参数，
+/// 保持 mpv 原生 `--loop-file` 兜底。
+fn append_mpv_config_args(args: &mut Vec<String>, config_dir: &Path) {
+    if let Err(e) = std::fs::create_dir_all(config_dir) {
+        tracing::warn!(err = %e, "创建 mpv config-dir 失败，回退 mpv 默认行为");
+        return;
+    }
+    tracing::info!(mpv_config_dir = %config_dir.display(), "mpv config-dir");
+    args.push(format!("--config-dir={}", config_dir.display()));
+
+    // 方案 1（2026-12-11）：循环点提前 seek。
+    // 把内嵌 Lua 物化到 config-dir，并作为 --script 传给 mpv；脚本在
+    // 按 fps 自适应 trim 在 EOF 前 seek 回 0，跳过尾帧排空，并设置 keep-open=yes
+    // 在 seek 期间保留最后一帧。--loop-file 仍保留作为兜底。
+    // 实测：4K60/7.3Mbps 约 19–20ms，4K24/31Mbps 约 46ms；
+    // 不是真正零间隙，双解码器/双实例方案仍明确排除。
+    match materialize_loop_preseek_script(config_dir) {
+        Ok(script_path) => {
+            tracing::info!(
+                script = %script_path.display(),
+                "循环点提前 seek 脚本已启用"
+            );
+            args.push(format!("--script={}", script_path.display()));
+        }
+        Err(e) => {
+            tracing::warn!(
+                err = %e,
+                "写入循环点提前 seek 脚本失败，回退 mpv 原生循环"
+            );
+        }
+    }
 }
 
 /// 视频音频状态，合并为单一 Mutex 以避免嵌套锁
@@ -409,12 +363,6 @@ pub struct VideoRenderer {
     speed: f32,
     /// 画质档位（决定 mpv `--scale` / `--cscale`）
     quality: VideoQuality,
-    /// 视频色彩空间探测结果（0=未知，1=SDR，2=HDR），供运行时画质切换复用
-    hdr_state: Arc<AtomicU8>,
-    /// 当前画质档位编码（0=Performance，1=Balanced，2=Quality），供探测线程读取最新档位
-    quality_code: Arc<AtomicU8>,
-    /// 画质变更代际：探测线程应用滤镜前校验，避免覆盖用户刚做的切换
-    quality_generation: Arc<AtomicU64>,
     /// 音量控制器（缓存 COM 接口），测试中可为 None
     volume_control: Option<Arc<Mutex<VolumeControl>>>,
     /// 视频宿主窗口（mpv 通过 --wid 渲染到它的子窗口；桌面嵌入操作的是宿主）
@@ -693,9 +641,6 @@ impl VideoRenderer {
             muted,
             speed,
             quality,
-            hdr_state: Arc::new(AtomicU8::new(HDR_STATE_UNKNOWN)),
-            quality_code: Arc::new(AtomicU8::new(quality_to_code(quality))),
-            quality_generation: Arc::new(AtomicU64::new(0)),
             volume_control,
             host: None,
             diag_stop: Arc::new(AtomicBool::new(false)),
@@ -779,7 +724,7 @@ impl VideoRenderer {
         // - --vd-queue-max-bytes=192MB：4K 10bit 5 帧约 124.5MB，留足余量；
         //   该值是上限而非预分配，深层队列（samples=50/secs=2）会触发
         //   d3d11va-copy 使 GPU 升到约 33%，必须避免
-        // - --ad-queue-max-bytes=4194304：音频解码队列上限 4MB（默认无限制）
+        // - --ad-queue-max-bytes=AD_QUEUE_MAX_BYTES：音频解码队列上限 4MB（默认无限制）
         // - --demuxer-max-back-bytes=0：禁用后退缓冲（默认 30MB）
         // - --demuxer-readahead-secs=0.5：配合 0.5s 缓存，压缩前向预读窗口
         //
@@ -787,7 +732,7 @@ impl VideoRenderer {
         // 导致 demuxer 无法缓冲任何数据包（日志："Too many packets in the demuxer
         // packet queues: 0 packets"），mpv 立即 video EOF + "No media data to loop"
         // 退出（0.2s），已嵌入壁纸层的空窗口被销毁 → 桌面黑屏 + 设置失败。
-        let (base_scale, base_cscale) = self.quality.filters_for(None);
+        let (base_scale, base_cscale) = self.quality.filters_for();
         // HDR 直通时关闭逐帧峰值计算（直通不做 tone mapping 峰值统计）。
         let hdr_peak = self.effective_hdr_compute_peak();
         let mut args = vec![
@@ -850,22 +795,22 @@ impl VideoRenderer {
             format!("--vd-queue-max-samples={VD_QUEUE_MAX_SAMPLES}"),
             format!("--vd-queue-max-secs={VD_QUEUE_MAX_SECS}"),
             format!("--vd-queue-max-bytes={VD_QUEUE_MAX_BYTES}"),
-            "--ad-queue-max-bytes=4194304".to_string(),
+            format!("--ad-queue-max-bytes={AD_QUEUE_MAX_BYTES}"),
             // v11.0：demuxer 后退缓冲清零；前向缓存由 --cache=yes + 0.5s 上限启用
             "--demuxer-max-back-bytes=0".to_string(),
-            "--cache-secs=0.5".to_string(),
+            format!("--cache-secs={CACHE_SECS}"),
             // Task 4：在 v10/v11 基础上进一步限流以降低内存占用。
-            // - --vd-lavc-threads=4：限制视频解码线程数。mpv 默认 0=按 CPU 核数自动
+            // - --vd-lavc-threads=SOFT_DECODE_THREADS：限制视频解码线程数。mpv 默认 0=按 CPU 核数自动
             //   上探（最多 16）。帧级多线程解码会为每条线程保留参考帧缓冲（1080p
             //   单帧 ≈3MB、4K ≈12MB），多核高端机在 hwdec 失败回退软解时会占用大量
             //   内存。固定为 4：对 1080p/4K 壁纸软解仍足够流畅，同时显著压低线程缓冲
             //   上限。注：hwdec=auto 走硬件解码时该参数不参与软解线程创建，仅在回退
             //   软解时生效，无副作用、不影响画质。
-            "--vd-lavc-threads=4".to_string(),
-            // - --demuxer-readahead-secs=0.5：配合 0.5s 缓存，压缩前向预读窗口。
+            format!("--vd-lavc-threads={SOFT_DECODE_THREADS}"),
+            // - --demuxer-readahead-secs=READAHEAD_SECS：配合 0.5s 缓存，压缩前向预读窗口。
             //   实测 0.5s 缓存的循环间隙优于默认缓存，且内存更低；壁纸为本地文件，
             //   0.5s 预读足够。
-            "--demuxer-readahead-secs=0.5".to_string(),
+            format!("--demuxer-readahead-secs={READAHEAD_SECS}"),
             // 根因 D：--d3d11-flip=no 强制 bitblt-model presentation。
             // mpv 默认使用 flip-model presentation，窗口被 SetParent 嵌入 WorkerW 壁纸层后，
             // flip-model swapchain 处于非法状态，嵌入后 SetWindowPos 触发重配置时 D3D11
@@ -897,37 +842,10 @@ impl VideoRenderer {
         // C 盘 Profile，违背"所有数据收束到安装目录"的设计理念。
         // 通过 --config-dir 将其重定向到数据根/mpv，与应用日志等其他数据一致。
         // 应用以命令行参数传全量配置（未使用任何 mpv 配置文件），该目录仅用于
-        // 阻止 mpv 写穿到 %APPDATA%\mpv，语义上容纳未来可能的用户自定义配置。
+        // 阻止 mpv 写穿到 %APPDATA%\mpv，语义上容纳未来可能的用户自定义配置；
+        // 同时在此物化循环点提前 seek 脚本（`loop_preseek.lua`）。
         let config_dir = crate::config::data_root().join("mpv");
-        if let Err(e) = std::fs::create_dir_all(&config_dir) {
-            tracing::warn!(err = %e, "创建 mpv config-dir 失败，回退 mpv 默认行为");
-        } else {
-            tracing::info!(mpv_config_dir = %config_dir.display(), "mpv config-dir");
-            args.push(format!("--config-dir={}", config_dir.display()));
-
-            // 方案 1（2026-12-11）：循环点提前 seek。
-            // 把内嵌 Lua 写到 config-dir，并作为 --script 传给 mpv；脚本在
-            // 按 fps 自适应 trim 在 EOF 前 seek 回 0，跳过尾帧排空，并设置 keep-open=yes
-            // 在 seek 期间保留最后一帧。--loop-file 仍保留作为兜底。
-            // 实测：4K60/7.3Mbps 约 19–20ms，4K24/31Mbps 约 46ms；
-            // 不是真正零间隙，双解码器/双实例方案仍明确排除。
-            let script_path = config_dir.join("loop_preseek.lua");
-            match std::fs::write(&script_path, LOOP_PRESEEK_LUA) {
-                Ok(()) => {
-                    tracing::info!(
-                        script = %script_path.display(),
-                        "循环点提前 seek 脚本已启用"
-                    );
-                    args.push(format!("--script={}", script_path.display()));
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        err = %e,
-                        "写入循环点提前 seek 脚本失败，回退 mpv 原生循环"
-                    );
-                }
-            }
-        }
+        append_mpv_config_args(&mut args, &config_dir);
 
         // 根据缩放模式设置视频缩放参数
         match self.base.scaling_mode {
@@ -987,6 +905,7 @@ impl VideoRenderer {
         let pid = self.base.process_pid();
         let mut context = VideoDiagContext::collect(&file, pid);
         context.hdr_passthrough = self.hdr_passthrough;
+        context.quality = self.quality;
         let thread_name = format!("video-diag-{}", pid.unwrap_or(0));
         let spawn = std::thread::Builder::new()
             .name(thread_name)
@@ -1626,6 +1545,41 @@ fn query_drop_counts(ipc: &Arc<Mutex<Option<MpvIpcClient>>>) -> DropCounts {
     counts
 }
 
+/// 诊断日志中与 mpv 运行参数同源的字段（由画质档与构建参数共用常量派生）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VideoDiagParams {
+    scale: &'static str,
+    cscale: &'static str,
+    cache_secs: f64,
+    readahead_secs: f64,
+    vd_queue_max_bytes: u64,
+    ad_queue_max_bytes: u64,
+    soft_decode_threads: u32,
+}
+
+impl VideoDiagParams {
+    fn from_quality(quality: VideoQuality) -> Self {
+        let (scale, cscale) = quality.filters_for();
+        Self {
+            scale,
+            cscale,
+            cache_secs: CACHE_SECS,
+            readahead_secs: READAHEAD_SECS,
+            vd_queue_max_bytes: VD_QUEUE_MAX_BYTES,
+            ad_queue_max_bytes: AD_QUEUE_MAX_BYTES,
+            soft_decode_threads: SOFT_DECODE_THREADS,
+        }
+    }
+
+    fn vd_queue_max_label(&self) -> String {
+        format!("{}MB", self.vd_queue_max_bytes / (1024 * 1024))
+    }
+
+    fn ad_queue_max_label(&self) -> String {
+        format!("{}MB", self.ad_queue_max_bytes / (1024 * 1024))
+    }
+}
+
 /// 一次性系统/显示器/文件上下文；异常首次出现时才写日志。
 #[derive(Debug, Clone)]
 struct VideoDiagContext {
@@ -1639,6 +1593,8 @@ struct VideoDiagContext {
     file: String,
     /// 应用侧 HDR 直通开关状态（由 `start_diagnostics` collect 后从渲染器写入）。
     hdr_passthrough: bool,
+    /// 当前画质档位（由 `start_diagnostics` collect 后从渲染器写入）。
+    quality: VideoQuality,
 }
 
 impl VideoDiagContext {
@@ -1667,12 +1623,20 @@ impl VideoDiagContext {
             gpu: gpu_adapter_name(),
             displays,
             file: file_name,
-            // 由调用方按渲染器当前开关写入，避免 collect 额外依赖渲染器实例。
+            // 由调用方按渲染器当前开关/画质写入，避免 collect 额外依赖渲染器实例。
             hdr_passthrough: false,
+            quality: VideoQuality::default(),
         }
     }
 
+    fn params(&self) -> VideoDiagParams {
+        VideoDiagParams::from_quality(self.quality)
+    }
+
     fn log_context(&self, first: &VideoDiagnostics) {
+        let params = self.params();
+        let vd_queue_max = params.vd_queue_max_label();
+        let ad_queue_max = params.ad_queue_max_label();
         tracing::info!(
             target: "mirrorstar::video_diag",
             event = "diagnostic_context",
@@ -1704,13 +1668,14 @@ impl VideoDiagContext {
             tone_mapping = ?first.tone_mapping,
             target_colorspace_hint = ?first.target_colorspace_hint,
             hdr_passthrough = self.hdr_passthrough,
-            scale = "ewa_lanczossharp",
+            scale = params.scale,
+            cscale = params.cscale,
             cache = "yes",
-            cache_secs = 0.5,
-            readahead_secs = 0.5,
-            vd_queue_max = "16MB",
-            ad_queue_max = "4MB",
-            soft_decode_threads = 4,
+            cache_secs = params.cache_secs,
+            readahead_secs = params.readahead_secs,
+            vd_queue_max = %vd_queue_max,
+            ad_queue_max = %ad_queue_max,
+            soft_decode_threads = params.soft_decode_threads,
             "视频诊断上下文"
         );
     }
@@ -1860,8 +1825,8 @@ fn is_copy_hwdec(value: &str) -> bool {
 
 /// 视频加载后一次性检查 `hwdec-current`：copy 模式关闭解码队列并告警一次。
 ///
-/// 仅在内容感知探测线程（`after_embed` 后无条件启动，不依赖诊断开关）开头调用，
-/// 不新增常驻线程。在约 1s 预算内短轮询，拿到具体的硬解器取值后判定；`no` /
+/// 由 `after_embed` 后无条件启动的一次性后台线程执行（不依赖诊断开关，不新增
+/// 常驻线程）。在约 1s 预算内短轮询，拿到具体的硬解器取值后判定；`no` /
 /// `auto*`（软解或尚未确定）继续轮询，超预算静默返回（不改变队列）。
 fn check_copy_hwdec_once(ipc: &Arc<Mutex<Option<MpvIpcClient>>>) {
     const GUARD_BUDGET: Duration = Duration::from_secs(1);
@@ -2041,6 +2006,23 @@ impl VideoRenderer {
             });
         if let Err(e) = spawn {
             tracing::warn!(error = %e, "启动视频切换探针线程失败，已跳过本次切换丢帧诊断");
+        }
+    }
+
+    /// 播放后一次性后台检查硬件解码模式。
+    ///
+    /// 仅执行 [`check_copy_hwdec_once`]（copy 模式关闭 `vd-queue-enable` 并告警），
+    /// 不再轮询 `video-params` 或读写 `scale`/`cscale`；缩放滤镜只由画质档位决定。
+    fn spawn_copy_hwdec_check(&self) {
+        let ipc = self.ipc.clone();
+        let spawn = std::thread::Builder::new()
+            .name("mirrorstar-video-hwdec-check".to_string())
+            .spawn(move || {
+                // 队列 copy 降级检查不依赖 MIRRORSTAR_VIDEO_DIAG：after_embed 后无条件执行一次。
+                check_copy_hwdec_once(&ipc);
+            });
+        if let Err(e) = spawn {
+            tracing::warn!(error = %e, "启动视频硬解模式检查线程失败");
         }
     }
 }
@@ -2346,13 +2328,12 @@ impl WallpaperRenderer for VideoRenderer {
     }
 
     fn set_video_quality(&mut self, quality: VideoQuality) {
+        // 同档位幂等：不重复向 mpv 下发相同属性。
+        if quality == self.quality {
+            return;
+        }
         self.quality = quality;
-        self.quality_code
-            .store(quality_to_code(quality), Ordering::Release);
-        self.quality_generation.fetch_add(1, Ordering::AcqRel);
-        // 已探测过色彩空间时按 SDR/HDR 选滤镜；未探测则用启动默认。
-        let is_hdr = hdr_state_to_option(self.hdr_state.load(Ordering::Acquire));
-        let (scale, cscale) = quality.filters_for(is_hdr);
+        let (scale, cscale) = quality.filters_for();
         let mut ipc = self.ipc.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ipc) = ipc.as_mut() {
             // scale/cscale 均支持运行时 set_property；失败仅告警，下次播放会按档位重建。
@@ -2490,119 +2471,10 @@ impl WallpaperRenderer for VideoRenderer {
                 }
             }
         }
-        // loadfile 后再探测色彩空间；探测线程异步切换，不阻塞首帧与嵌入流程。
-        self.spawn_scaler_probe();
+        // loadfile 后一次性后台检查硬件解码模式（copy 模式关闭解码队列），
+        // 不阻塞首帧与嵌入流程。
+        self.spawn_copy_hwdec_check();
         Ok(())
-    }
-
-    /// 播放后异步探测视频色彩空间与硬件解码状态。
-    ///
-    /// 性能/均衡档固定 bicubic，不再按 SDR 切换到 spline36（该色度缩放路径
-    /// 会在循环点黑屏，且与 bicubic 的 GPU 差异在测量噪声内）；画质档固定 EWA。
-    /// 探测线程仍保留：用于 HDR 诊断、队列 copy 降级检查与日志上下文。
-    fn spawn_scaler_probe(&self) {
-        let ipc = self.ipc.clone();
-        let hdr_state = self.hdr_state.clone();
-        let quality_code = self.quality_code.clone();
-        let quality_generation = self.quality_generation.clone();
-        let file_path = self.file_path.clone();
-        let spawn = std::thread::Builder::new()
-            .name("mirrorstar-video-scaler".to_string())
-            .spawn(move || {
-                // 队列 copy 降级检查不依赖 MIRRORSTAR_VIDEO_DIAG：本线程在 after_embed
-                // 后无条件启动，先于色彩空间探测执行一次（不新增常驻线程）。
-                check_copy_hwdec_once(&ipc);
-                let Some((gamma, primaries)) = poll_video_color_params(&ipc) else {
-                    tracing::debug!(
-                        target: "mirrorstar::video",
-                        event = "scaler_probe",
-                        file_path = %file_path,
-                        "视频色彩空间探测超时，保持启动缩放滤镜"
-                    );
-                    return;
-                };
-                let is_hdr = is_hdr_gamma(&gamma);
-                hdr_state.store(
-                    if is_hdr { HDR_STATE_HDR } else { HDR_STATE_SDR },
-                    Ordering::Release,
-                );
-
-                if is_hdr {
-                    tracing::debug!(
-                        target: "mirrorstar::video",
-                        event = "scaler_probe",
-                        file_path = %file_path,
-                        gamma = %gamma,
-                        primaries = %primaries,
-                        "HDR 视频保持 bicubic 启动滤镜"
-                    );
-                    return;
-                }
-
-                // SDR：按最新画质档位切换；画质档固定 EWA，不参与内容感知切换。
-                for _ in 0..2 {
-                    let generation = quality_generation.load(Ordering::Acquire);
-                    let quality = quality_from_code(quality_code.load(Ordering::Acquire));
-                    if quality == VideoQuality::Quality {
-                        tracing::debug!(
-                            target: "mirrorstar::video",
-                            event = "scaler_probe",
-                            file_path = %file_path,
-                            gamma = %gamma,
-                            primaries = %primaries,
-                            "画质档固定 EWA，跳过内容感知缩放切换"
-                        );
-                        return;
-                    }
-                    let (scale, cscale) = quality.filters_for(Some(false));
-                    if generation != quality_generation.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    let (current_scale, current_cscale) = read_scaler_filters(&ipc);
-                    if current_scale.as_deref() == Some(scale)
-                        && current_cscale.as_deref() == Some(cscale)
-                    {
-                        tracing::debug!(
-                            target: "mirrorstar::video",
-                            event = "scaler_probe",
-                            file_path = %file_path,
-                            gamma = %gamma,
-                            primaries = %primaries,
-                            scale,
-                            cscale,
-                            "SDR 缩放滤镜已是目标值，跳过重复切换"
-                        );
-                        return;
-                    }
-                    let before = query_drop_counts(&ipc);
-                    let applied = apply_scaler_filters(&ipc, scale, cscale);
-                    let after = query_drop_counts(&ipc);
-                    tracing::debug!(
-                        target: "mirrorstar::video",
-                        event = "scaler_switch",
-                        file_path = %file_path,
-                        gamma = %gamma,
-                        primaries = %primaries,
-                        quality = ?quality,
-                        scale,
-                        cscale,
-                        applied,
-                        frame_drops_before = ?before.frame_drops,
-                        frame_drops_after = ?after.frame_drops,
-                        "内容感知缩放滤镜已应用"
-                    );
-                    return;
-                }
-                tracing::debug!(
-                    target: "mirrorstar::video",
-                    event = "scaler_probe",
-                    file_path = %file_path,
-                    "画质档位在探测期间持续变化，跳过本次缩放切换"
-                );
-            });
-        if let Err(e) = spawn {
-            tracing::warn!(error = %e, "启动视频色彩空间探测线程失败");
-        }
     }
 
     /// 原子交换就绪判断（DR-33）：轮询 mpv 至 `width>0 且 idle-active=false`
@@ -3352,29 +3224,181 @@ mod tests {
 
     // ========== Common args tests ==========
 
-    #[test]
-    fn hdr_gamma_detection_covers_pq_hlg_and_sdr() {
-        for hdr in ["pq", "hlg", "smpte2084", "arib-std-b67", " PQ "] {
-            assert!(is_hdr_gamma(hdr), "{hdr} 应判定为 HDR");
-        }
-        for sdr in ["srgb", "bt.1886", "gamma2.2", "linear"] {
-            assert!(!is_hdr_gamma(sdr), "{sdr} 应判定为 SDR");
-        }
+    fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "mirrorstar_video_{tag}_{}_{}_{}",
+            std::process::id(),
+            seq,
+            nanos
+        ))
     }
 
     #[test]
-    fn quality_code_roundtrip_and_unknown_fallback() {
-        for quality in [
-            VideoQuality::Performance,
-            VideoQuality::Balanced,
-            VideoQuality::Quality,
-        ] {
-            assert_eq!(quality_from_code(quality_to_code(quality)), quality);
+    fn materialize_loop_preseek_script_writes_then_reuses() {
+        let dir = unique_temp_dir("script_first");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let path = materialize_loop_preseek_script(&dir).expect("首次物化应成功");
+        assert_eq!(path, dir.join(LOOP_PRESEEK_SCRIPT_NAME));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            LOOP_PRESEEK_LUA,
+            "物化脚本内容应与内嵌脚本一致"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "不应残留临时文件: {entries:?}");
+
+        // 置为只读后再次物化：内容一致时应直接复用，不尝试重写/替换。
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        let reused = materialize_loop_preseek_script(&dir).expect("内容一致时应复用而不重写");
+        assert_eq!(reused, path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), LOOP_PRESEEK_LUA);
+
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&path, perms).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materialize_loop_preseek_script_replaces_outdated_content() {
+        let dir = unique_temp_dir("script_replace");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join(LOOP_PRESEEK_SCRIPT_NAME);
+        std::fs::write(&target, "old-content").unwrap();
+
+        materialize_loop_preseek_script(&dir).expect("内容不一致时应原子替换");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), LOOP_PRESEEK_LUA);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materialize_loop_preseek_script_concurrent_calls_are_complete() {
+        let dir = unique_temp_dir("script_concurrent");
+        let _ = std::fs::remove_dir_all(&dir);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = dir.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let path = materialize_loop_preseek_script(&dir).expect("并发物化应成功");
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), LOOP_PRESEEK_LUA);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("物化线程不应 panic");
         }
-        assert_eq!(quality_from_code(255), VideoQuality::Balanced);
-        assert_eq!(hdr_state_to_option(HDR_STATE_UNKNOWN), None);
-        assert_eq!(hdr_state_to_option(HDR_STATE_SDR), Some(false));
-        assert_eq!(hdr_state_to_option(HDR_STATE_HDR), Some(true));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(LOOP_PRESEEK_SCRIPT_NAME)).unwrap(),
+            LOOP_PRESEEK_LUA
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "并发物化后不应残留临时文件: {entries:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_mpv_config_args_omits_script_on_failure() {
+        // 目标脚本路径被目录占用 → 原子替换失败：保留 --config-dir，省略 --script。
+        let dir = unique_temp_dir("script_fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(LOOP_PRESEEK_SCRIPT_NAME)).unwrap();
+        let mut args = Vec::new();
+        append_mpv_config_args(&mut args, &dir);
+        assert!(
+            args.iter()
+                .any(|a| a == &format!("--config-dir={}", dir.display())),
+            "config-dir 创建成功时应保留 --config-dir，实际: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.starts_with("--script=")),
+            "脚本物化失败时应省略 --script，实际: {args:?}"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "失败路径应清理临时文件: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // config-dir 本身无法创建（路径是文件）→ 两者都省略。
+        let file_path = unique_temp_dir("script_fail_file");
+        let _ = std::fs::remove_file(&file_path);
+        std::fs::write(&file_path, "not a dir").unwrap();
+        let mut args = Vec::new();
+        append_mpv_config_args(&mut args, &file_path);
+        assert!(!args.iter().any(|a| a.starts_with("--config-dir=")));
+        assert!(!args.iter().any(|a| a.starts_with("--script=")));
+        let _ = std::fs::remove_file(&file_path);
+    }
+
+    #[test]
+    fn diagnostic_params_follow_quality_and_constants() {
+        let balanced = VideoDiagParams::from_quality(VideoQuality::Balanced);
+        assert_eq!(balanced.scale, "bicubic");
+        assert_eq!(balanced.cscale, "bicubic");
+        assert_eq!(balanced.cache_secs, 0.5);
+        assert_eq!(balanced.readahead_secs, 0.5);
+        assert_eq!(balanced.vd_queue_max_bytes, 192 * 1024 * 1024);
+        assert_eq!(balanced.ad_queue_max_bytes, 4 * 1024 * 1024);
+        assert_eq!(balanced.soft_decode_threads, 4);
+        assert_eq!(balanced.vd_queue_max_label(), "192MB");
+        assert_eq!(balanced.ad_queue_max_label(), "4MB");
+
+        let quality = VideoDiagParams::from_quality(VideoQuality::Quality);
+        assert_eq!(quality.scale, "ewa_lanczossharp");
+        assert_eq!(quality.cscale, "ewa_lanczossharp");
+        assert_eq!(quality.cache_secs, CACHE_SECS);
+        assert_eq!(quality.readahead_secs, READAHEAD_SECS);
+        assert_eq!(quality.vd_queue_max_bytes, VD_QUEUE_MAX_BYTES);
+        assert_eq!(quality.ad_queue_max_bytes, AD_QUEUE_MAX_BYTES);
+        assert_eq!(quality.soft_decode_threads, SOFT_DECODE_THREADS);
+    }
+
+    #[test]
+    fn set_video_quality_updates_field_and_is_idempotent() {
+        let mut renderer = create_renderer_with_quality(ScalingMode::Fill, VideoQuality::Balanced);
+        renderer.set_video_quality(VideoQuality::Balanced);
+        assert_eq!(
+            renderer.quality,
+            VideoQuality::Balanced,
+            "同档位调用应保持原档位"
+        );
+        renderer.set_video_quality(VideoQuality::Quality);
+        assert_eq!(
+            renderer.quality,
+            VideoQuality::Quality,
+            "档位变化应更新渲染器档位"
+        );
     }
 
     #[test]
@@ -4264,9 +4288,6 @@ mod tests {
             muted: false,
             speed: 1.0,
             quality: VideoQuality::Balanced,
-            hdr_state: Arc::new(AtomicU8::new(HDR_STATE_UNKNOWN)),
-            quality_code: Arc::new(AtomicU8::new(quality_to_code(VideoQuality::Balanced))),
-            quality_generation: Arc::new(AtomicU64::new(0)),
             volume_control: None,
             host: None,
             diag_stop: Arc::new(AtomicBool::new(false)),

@@ -170,8 +170,6 @@ export component Dropdown inherits Rectangle {
     in property <[OptionItem]> options;
     in property <int> current-index: 0;
     in property <bool> enabled: true;
-    // 调用方指定的身份，用于浮层回派选择结果。
-    in property <int> id: 0;
     // 展开态为**只读输入**，由根级浮层状态驱动，仅控制外观与箭头方向。
     in property <bool> expanded: false;
 
@@ -963,7 +961,6 @@ export component UnitRowUi inherits Rectangle {
         }
 
         Dropdown {
-            id: root.dd-id;
             label: "激活壁纸池";
             options: root.pool-options;
             current-index: root.data.pool-index;

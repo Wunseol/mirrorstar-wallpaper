@@ -799,10 +799,6 @@ pub trait WallpaperRenderer: Send {
     fn pause_for_fullscreen(&mut self) -> Result<(), crate::MirrorStarError> {
         self.pause()
     }
-    /// 视频加载后的内容感知缩放探测；默认无操作，仅视频渲染器覆写。
-    ///
-    /// 临时接口：待内容感知画质方案稳定后，可迁回 `VideoRenderer` 固有方法。
-    fn spawn_scaler_probe(&self) {}
     /// 恢复壁纸
     fn resume(&mut self) -> Result<(), crate::MirrorStarError>;
     /// 设置壁纸窗口位置和大小

@@ -138,6 +138,27 @@ pub struct AppState {
     pub tray_pure_mode_item: OnceLock<tauri::menu::CheckMenuItem<tauri::Wry>>,
 }
 
+/// 同步托盘「暂停/恢复壁纸」菜单状态与文本（SD-50）。
+///
+/// 供 UI 侧 `resume_wallpaper` 解除托盘暂停位（`PauseReason::TRAY`）后调用：
+/// `tray_paused` 与菜单文本必须与引擎位图保持一致，否则托盘下次点击方向与文本均错位。
+/// 菜单 `set_text` 会阻塞等待主线程，故经 `spawn_blocking` 在非主线程调用。
+pub(crate) fn sync_tray_pause_ui(state: &AppState, paused: bool) {
+    state.tray_paused.store(paused, Ordering::SeqCst);
+    let text = if paused {
+        "恢复壁纸"
+    } else {
+        "暂停壁纸"
+    };
+    if let Some(item) = state.tray_pause_resume_item.get().cloned() {
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = item.set_text(text) {
+                tracing::warn!(error = %e, "同步托盘菜单文本失败");
+            }
+        });
+    }
+}
+
 // ── Global Statics ──────────────────────────────────────────────────────────
 //
 // 全局静态量收敛评估（保守策略：全部保留，仅文档化）

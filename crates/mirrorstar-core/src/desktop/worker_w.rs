@@ -833,7 +833,10 @@ fn calculate_per_monitor_child_coords(
 ///   回退到宿主全尺寸（与历史行为一致）
 ///
 /// 宿主为 Progman（raised desktop）时与 WorkerW 的坐标语义相同：两者都覆盖虚拟桌面。
-fn calculate_embed_coords(
+///
+/// 嵌入路径与排列切换后的窗口几何同步（`DesktopIntegrator::arrangement_window_rects`）
+/// 共用本函数，保证两处坐标规则一致。
+pub(crate) fn calculate_embed_coords(
     host_rect: &RECT,
     display_id: &str,
     arrangement: Arrangement,

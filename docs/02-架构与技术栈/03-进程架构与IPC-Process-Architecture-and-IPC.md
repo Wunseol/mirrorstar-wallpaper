@@ -175,7 +175,7 @@ fn ensure_single_instance() -> bool {
 - **生命周期**：按需启动 → 握手（`Hello`）→ 关闭主窗口立即退出 / 托盘隐藏后按空闲超时（默认 300s，环境变量 `MIRRORSTAR_UI_IDLE_TIMEOUT_SECS`）退出回收内存 → 再次请求可重新拉起；**同一时刻至多一个实例**
 - **用户主动唤起时置前聚焦**：托盘 / 菜单 / 二次启动触发的显示、还原、置前会调用 `SetForegroundWindow`（壳侧先 `AllowSetForegroundWindow(ui_pid)`），使任务栏按钮恢复「一次点击最小化、再一次还原」；受 Windows 前台锁限制时仅记日志。纯净模式等非用户主动场景仍禁止抢前台；窗口标题保持"镜星壁纸"，被全屏检测按标题精确排除
 - **网格与预览**：原生 Slint 虚拟化壁纸网格（固定卡尺寸 + 固定列数，仅实例化可见区间 ±2 行缓冲）；缩略图按本地文件路径直读（不经 IPC 传字节）；图片/GIF 自绘，视频在 UI 进程内 spawn mpv 子窗口，网页按需创建临时 WebView2 子窗口（关闭后 `msedgewebview2.exe` 计数回落 0）
-- **事件转发**：壳侧事件桥以 `bridge::FORWARDED_EVENTS`（14 个：壁纸增/删/更新、缩略图失败、源缺失、状态变更、轮换、加载、GIF 超大、配置变更、配置加载错误、桌面状态、音频禁用、显示器热插拔）为唯一事实来源，仅在 UI 进程运行时惰性转发为 `Event`（无 UI 进程时零开销、零报错）
+- **事件转发**：壳侧事件桥以 `bridge::FORWARDED_EVENTS`（15 个：壁纸增/删/更新、缩略图失败、源缺失、状态变更、轮换、加载、GIF 超大、配置变更、配置加载错误、桌面状态、音频禁用、显示器热插拔、单元状态刷新 `units-changed`）为唯一事实来源，仅在 UI 进程运行时惰性转发为 `Event`（无 UI 进程时零开销、零报错）
 
 ### 1.4 COM 初始化策略
 
@@ -445,7 +445,7 @@ MirrorStar 的主窗口不在应用启动时创建，也不由壳创建任何 We
 | 定义位置 | `mirrorstar-core::ui_proto`（壳与 `mirrorstar-ui` 共享） |
 | 传输方式 | UI 子进程标准输入 / 标准输出（**非**命名管道；同步 stdio 行读写） |
 | 协议格式 | 一行一条 JSON（NDJSON 行协议） |
-| 消息类型 | `Hello`（握手）/ `Request`（业务请求 + request_id）/ `Response`（应答）/ `Event`（壳→UI 异步推送，源为 `FORWARDED_EVENTS` 的 14 个事件）/ `Control`（生命周期控制：壳→UI 的 `Show` / `Hide` / `Toggle` / `Exit`，UI→壳的 `WindowHidden` / `WindowShown` 供空闲退出计时（关闭主窗口时 UI 在退出前上报 `WindowHidden`）） |
+| 消息类型 | `Hello`（握手）/ `Request`（业务请求 + request_id）/ `Response`（应答）/ `Event`（壳→UI 异步推送，源为 `FORWARDED_EVENTS` 的 15 个事件）/ `Control`（生命周期控制：壳→UI 的 `Show` / `Hide` / `Toggle` / `Exit`，UI→壳的 `WindowHidden` / `WindowShown` 供空闲退出计时（关闭主窗口时 UI 在退出前上报 `WindowHidden`）） |
 
 ### 4.3 连接重试（实测自 subprocess_base.rs）
 

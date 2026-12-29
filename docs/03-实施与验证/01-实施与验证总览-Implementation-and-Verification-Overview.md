@@ -131,7 +131,7 @@ graph LR
 | 全屏检测 | ✅ 已实现 | 系统/对象 WinEvent + 500ms QUNS/前台根探针 + 2s 全量兜底 + 400ms 会话确认 |
 | 音量控制 | ✅ 已实现 | 视频经 WASAPI 进程级（mpv）控制，网页经 wp-proc IPC 控制音量/静音；无音频设备时降级 no-op |
 | IPC 通信 | ✅ 已实现 | mpv 原生 JSON 管道 + wp-proc 自定义管道（`MpvIpcClient` / `WpProcIpcClient`）+ `ui_proto` NDJSON over stdio（壳 ↔ `mirrorstar-ui`） |
-| 进程管理 | ✅ 已实现 | `ProcessManager` 子进程管理 + 退出监听/崩溃检测；异常退出不自动 respawn（仅标记 `Terminated` 并通知 UI） |
+| 进程管理 | ✅ 已实现 | `ProcessManager` 子进程管理 + 退出监听/崩溃检测；异常退出同步 `state()`/`hwnd()` 为死亡态并通知 UI，由 `liveness_watchdog` 下一轮经 `heal_terminated_renderer` 受控重建（60s 冷却） |
 | 配置管理 | ✅ 已实现 | TOML + 热重载 + 原子写入 + 校验 + 缩略图管理 |
 | Tauri 应用层 | ✅ 已实现 | 命令注册 + 托盘 + 单实例 + DPI 感知 + 电源监控 |
 | Web 壁纸子进程 | ✅ 已实现 | 壳 `--wp-proc` 模式（`mirrorstar-wp-proc` 库 crate）+ `WpProcIpcClient` + `WebRenderer` |

@@ -19,13 +19,14 @@
 
 | 壁纸类型 | 渲染路径 | 资源占用 |
 |----------|----------|----------|
-| JPG / JPEG / PNG / BMP / TIF / TIFF / DIB | 原生壁纸 API（`SystemParametersInfoW` + 注册表缩放） | 零运行时资源 |
+| JPG / JPEG / PNG / BMP / TIF / TIFF / DIB（单显示器） | 原生壁纸 API（`SystemParametersInfoW` + 注册表缩放） | 零运行时资源 |
+| JPG / JPEG / PNG / BMP / TIF / TIFF / DIB（多显示器） | image crate 解码 + WorkerW 嵌入（GDI 双缓冲） | 窗口 + GPU 上下文 |
 | WebP / ICO | image crate 解码 + WorkerW 嵌入（GDI 双缓冲） | 窗口 + GPU 上下文 |
 | GIF | image crate 解码 + WorkerW 嵌入 | 窗口 + 帧缓冲 |
 | 视频 | mpv.exe 子进程 + WorkerW 嵌入 | 窗口 + 解码器 |
 | 网页 | WebView2（wp-proc 子进程）+ WorkerW 嵌入 | 窗口 + 浏览器运行时 |
 
-**设计原则**：静态图片优先走 Native 路径（零资源）；WebP/ICO 及所有动态壁纸走 WorkerW 嵌入路径。从 Native 切换到 WorkerW（或反之）时，先调用 `clear_native_wallpaper()` 清除原生壁纸，再启动对应渲染。
+**设计原则**：单显示器下静态图片优先走 Native 路径（零资源）；多显示器下静态图片统一走 WorkerW 嵌入路径（`determine_wallpaper_mode_with_workerw_override(..., true)`）——`SystemParametersInfoW` 与 `clear_native_wallpaper()` 都是整机全局操作，无法按显示器独立设置，多屏必须用独立渲染器才能保证每屏独立/同图/跨屏几何与清除互不影响。WebP/ICO 及所有动态壁纸始终走 WorkerW 嵌入路径。从 Native 切换到 WorkerW（或反之）时，先调用 `clear_native_wallpaper()` 清除原生壁纸，再启动对应渲染。
 
 > **格式边界**：添加入口识别格式为 `jpg/jpeg/png/bmp/webp/tif/tiff/ico`（`config/detect.rs` 的 `IMAGE_EXTS`，无 `dib`）。原生 API 实际支持 `jpg/jpeg/png/bmp/tif/tiff/dib`；`.dib` 不在添加识别列表，当前无法通过添加入口加入。
 

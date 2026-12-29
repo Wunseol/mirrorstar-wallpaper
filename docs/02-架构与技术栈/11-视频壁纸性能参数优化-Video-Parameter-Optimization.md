@@ -5,7 +5,7 @@
 | 项目名称 | MirrorStar Wallpaper（镜星壁纸）              |
 | 文档版本 | v1.11                                   |
 | 更新日期 | 2026-12-11                              |
-| 文档状态 | 参数方案已确认；缓存/队列/内容感知三档画质/HDR peak 三档映射/异常诊断已实现并通过功能测试；HDR 直通实验开关（手动，默认关闭）、HDR 诊断字段、队列 copy 独立化已实现；预览画质播放器参数已实现；HDR 显示器/Windows HDR 自动检测与 WorkerW HDR 真机视觉验证待做；帧率不匹配已决策不处理；阶段性回归完成（2026-12-10）：自动化测试与视频/预览冒烟通过；真实 WorkerW HDR 视觉与 copy 分支仍受限；0.1.9 vs 0.1.8 性能对比已实机实测（第 14 节，v1.8）；2026-12-11：SDR `spline36` 循环点黑屏已定位并回退为 `bicubic`，性能档=均衡档，保留三档 UI 为后续代理/转码预留；方案 1 循环点提前 seek 已实现（见 3.3）；2026-12-11：方案 2（轮切关闭时连续流）设计已记录，未落地（见第 16 节）（v1.11） |
+| 文档状态 | 参数方案已确认；缓存/队列/三档画质/HDR peak 三档映射/异常诊断已实现并通过功能测试；HDR 直通实验开关（手动，默认关闭）、HDR 诊断字段、队列 copy 独立化已实现；预览画质播放器参数已实现；HDR 显示器/Windows HDR 自动检测与 WorkerW HDR 真机视觉验证待做；帧率不匹配已决策不处理；阶段性回归完成（2026-12-10）：自动化测试与视频/预览冒烟通过；真实 WorkerW HDR 视觉与 copy 分支仍受限；0.1.9 vs 0.1.8 性能对比已实机实测（第 14 节，v1.8）；2026-12-11：SDR `spline36` 循环点黑屏已定位并回退为 `bicubic`，性能档=均衡档，保留三档 UI 为后续代理/转码预留；方案 1 循环点提前 seek 已实现（见 3.3）；2026-12-11：方案 2（轮切关闭时连续流）设计已记录，未落地（见第 16 节）（v1.11） |
 
 > 本文档记录视频壁纸（mpv）性能参数的完整结论：循环点缓存、诊断、色度/亮度缩放、软解线程、解码队列、HDR peak 与三档画质。文档同时区分“已实现”“已确认待实现”“未解决”，避免把设计当成现状。
 
@@ -127,13 +127,11 @@
 - HDR 屏直通成功时，跳过 tone mapping/peak，上表 HDR 数据不适用；
 - 4K 屏升采样仍未实测，不据此修改 `scale` 策略。
 
-### 3.1 内容感知探测（保留，但不再切缩放器）
+### 3.1 内容感知探测（已删除，缩放滤镜只由画质档决定）
 
-- 启动参数：性能/均衡 `bicubic`；画质 `ewa_lanczossharp`。
-- `loadfile` 后仍异步探测 `video-params`（最长 2s），但探测结果不再改变 `scale/cscale`：
-  - 性能/均衡：SDR/HDR 均固定 `bicubic`；
-  - 画质：固定 `ewa_lanczossharp`；
-  - 探测线程保留用于 HDR 诊断、队列 copy 降级检查与日志上下文。
+- 启动参数：性能/均衡 `bicubic`；画质 `ewa_lanczossharp`，`scale/cscale` 由 `VideoQuality` 单一来源决定。
+- `loadfile` 后不再探测 `video-params`，也不再读写 `scale/cscale`；原有内容感知探测链路（轮询线程、状态字段与临时接口）已整体删除。
+- 一次性后台线程仅保留 `hwdec-current` 检查（copy 模式关闭 `vd-queue-enable`，见 6.3）；HDR 信息由运行时诊断线程查询 `video-params` 提供。
 - 因此当前不存在“播放中切缩放器”的丢帧路径；历史上 `bicubic → spline36` 的 0–1 帧切换数据仅作记录。
 
 ### 3.2 2026-12-11 循环点黑屏回归：`spline36` 回退
@@ -149,7 +147,7 @@
 
 ### 3.3 循环点提前 seek（方案 1，2026-12-11）
 
-- 实现：`loop_preseek.lua` 通过 `--script` 加载；trim 按 fps 自适应 `max(0.07, 2/fps + 0.03)`（60fps 约 70ms、24fps 约 113ms），在 `duration - trim` 执行 `seek 0 absolute`，跳过 50–83ms 的尾帧排空；脚本设置 `keep-open=yes`，在 seek 期间保留最后一帧；`--loop-file` 保留作为兜底。
+- 实现：`loop_preseek.lua` 物化到 mpv config-dir（内容已一致时直接复用，否则写同目录临时文件后原子替换；失败告警并省略 `--script`）并通过 `--script` 加载；trim 按 fps 自适应 `max(0.07, 2/fps + 0.03)`（60fps 约 70ms、24fps 约 113ms），在 `duration - trim` 执行 `seek 0 absolute`，跳过 50–83ms 的尾帧排空；脚本设置 `keep-open=yes`，在 seek 期间保留最后一帧；`--loop-file` 保留作为兜底。
 - 队列保持 q5（5 帧 / 0.2s / 192MB），不改 `vd-queue`。
 - 实测（桌面 WorkerW，fixed=100ms vs adaptive）：
   - 4K60 / 41Mbps：fixed 实际切 100ms；adaptive 实际切 **67ms**（多保留 33ms，约 2 帧）；
@@ -346,7 +344,7 @@
 | 0.5s 缓存 + 0.5s 预读 + 关闭后退缓存 | 已实现 |
 | 5 帧 / 0.2s / 192MB 队列 | 已实现 |
 | 三档 `scale/cscale`（性能/均衡 bicubic，画质 ewa；SDR spline36 已回退） | 已实现（2026-12-11 回退） |
-| 内容感知探测（仅诊断，不切缩放器） | 已实现 |
+| 内容感知探测链路（SDR/HDR 切换缩放器） | 已删除（`scale/cscale` 由画质档单一来源决定，见 3.1） |
 | SDR spline36 循环点黑屏回归 | 已定位并回退（2026-12-11，见 3.2） |
 | 循环点提前 seek（方案 1，q5） | 已实现（2026-12-11，见 3.3） |
 | 三档 `hdr-compute-peak` 映射 | 已实现 |
@@ -428,7 +426,7 @@
 | 均衡（默认） | 同性能 | 同性能 | no |
 | 画质 | `ewa_lanczossharp` | `ewa_lanczossharp` | auto |
 
-> 内容感知探测仍保留，但不再切换缩放器；性能/均衡固定 `bicubic`，画质固定 `ewa`。`spline36` 因 `cscale` 循环点黑屏已回退（见 3.2）；`--scale` 仅在 4K 屏升采样时生效。
+> 内容感知探测链路已删除，缩放滤镜只由画质档决定；性能/均衡固定 `bicubic`，画质固定 `ewa`。`spline36` 因 `cscale` 循环点黑屏已回退（见 3.2）；`--scale` 仅在 4K 屏升采样时生效。
 
 ### 代码显式传参（与 video.rs 一致）
 

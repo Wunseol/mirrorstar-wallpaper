@@ -1065,6 +1065,44 @@ mod tests {
     // 的自愈机制：已暂停的存活渲染器能通过后续 resume_all_fast 恢复正常。
 
     #[test]
+    fn sd50_tray_pause_then_resume_clears_bit_so_fullscreen_pause_still_applies() {
+        // SD-50 回归：托盘暂停（TRAY 位）→ UI 恢复（resume_all_fast(TRAY)）后：
+        // 1) TRAY 位清空，全部 sender 收到 Resume（托盘暂停是全局的）；
+        // 2) 之后全屏暂停仍能正常下发 Pause（无残留位导致 was_paused 早退）；
+        // 3) 退出全屏能正常下发 Resume。
+        let mut engine = create_test_engine_no_com();
+        let (sender, mut rx, _shared) = create_pause_channel();
+        engine.pause_senders.insert("monitor_0".to_string(), sender);
+
+        // 1. 托盘暂停 → Pause + TRAY 位
+        assert!(engine.pause_all_fast(PauseReason::TRAY).unwrap().is_empty());
+        assert!(matches!(rx.try_recv(), Ok(PauseCommand::Pause)));
+        assert!(engine.pause_reasons_snapshot().contains(PauseReason::TRAY));
+
+        // 2. UI 恢复 → resume_all_fast(TRAY)：清位 + 全部 Resume
+        assert!(engine
+            .resume_all_fast(PauseReason::TRAY)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(rx.try_recv(), Ok(PauseCommand::Resume)));
+        assert!(engine.pause_reasons_snapshot().is_empty());
+
+        // 3. 全屏暂停仍真正下发 Pause（无残留位导致 was_paused 早退）
+        assert!(engine
+            .pause_all_fast(PauseReason::FULLSCREEN)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(rx.try_recv(), Ok(PauseCommand::Pause)));
+
+        // 4. 退出全屏 → Resume
+        assert!(engine
+            .resume_all_fast(PauseReason::FULLSCREEN)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(rx.try_recv(), Ok(PauseCommand::Resume)));
+    }
+
+    #[test]
     fn w004_pause_all_partial_failure_self_heals() {
         // W-004 核心验证：pause_all_fast 部分失败后，保留 bit 使后续
         // resume_all_fast 能恢复已暂停的存活渲染器。

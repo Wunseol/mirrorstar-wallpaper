@@ -1702,7 +1702,6 @@ export component MainWindow inherits Window {
                     // ── 显示 ──
                     SectionTitle { text: "显示"; }
                     Dropdown {
-                        id: 1;
                         label: "目标显示器";
                         options: root.display-options;
                         current-index: root.display-index;
@@ -1711,7 +1710,6 @@ export component MainWindow inherits Window {
                         open-requested(x, y, w, idx) => { kb-root.focus(); root.dd-toggle(1, x, y, w, idx); }
                     }
                     Dropdown {
-                        id: 2;
                         label: "缩放模式";
                         options: root.scaling-options;
                         current-index: root.scaling-index;
@@ -1719,7 +1717,6 @@ export component MainWindow inherits Window {
                         open-requested(x, y, w, idx) => { kb-root.focus(); root.dd-toggle(2, x, y, w, idx); }
                     }
                     Dropdown {
-                        id: 3;
                         label: "多屏排列";
                         options: root.arrangement-options;
                         current-index: root.arrangement-index;
@@ -1727,7 +1724,6 @@ export component MainWindow inherits Window {
                         open-requested(x, y, w, idx) => { kb-root.focus(); root.dd-toggle(3, x, y, w, idx); }
                     }
                     Dropdown {
-                        id: 4;
                         label: "全屏时处置";
                         options: root.fullscreen-options;
                         current-index: root.fullscreen-index;
@@ -1779,7 +1775,6 @@ export component MainWindow inherits Window {
                         stepped(d) => { kb-root.focus(); root.speed-stepped(d); }
                     }
                     Dropdown {
-                        id: 6;
                         label: "视频画质";
                         options: root.video-quality-options;
                         current-index: root.video-quality-index;
@@ -1836,7 +1831,6 @@ export component MainWindow inherits Window {
                         blur-requested() => { kb-root.focus(); }
                     }
                     Dropdown {
-                        id: 5;
                         label: "切换顺序";
                         options: root.order-options;
                         current-index: root.rotation-order-index;

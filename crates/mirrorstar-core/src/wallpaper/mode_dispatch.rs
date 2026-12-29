@@ -51,7 +51,7 @@ pub enum WallpaperMode {
     WorkerW,
 }
 
-/// 根据壁纸来源和类型决定使用 Native 还是 WorkerW 模式
+/// 根据壁纸来源和类型决定使用 Native 还是 WorkerW 模式（单屏默认策略）
 ///
 /// - Image + 支持原生 API 的文件格式 → Native
 /// - Image + 不支持原生 API 的格式 → WorkerW
@@ -60,11 +60,27 @@ pub fn determine_wallpaper_mode(
     source: &WallpaperSource,
     wallpaper_type: WallpaperType,
 ) -> WallpaperMode {
+    determine_wallpaper_mode_with_workerw_override(source, wallpaper_type, false)
+}
+
+/// 兼容多屏拓扑的模式判定。
+///
+/// Native 使用整机 `SystemParametersInfoW` + 全局清除，无法按显示器独立设置；
+/// `force_workerw_for_static = true`（当前枚举到多块显示器）时，静态图片改走
+/// WorkerW 渲染器，保证每屏独立/跨屏/同图排列下的窗口几何与清除互不影响。
+/// 单显示器保持 Native（零运行时资源）。
+pub fn determine_wallpaper_mode_with_workerw_override(
+    source: &WallpaperSource,
+    wallpaper_type: WallpaperType,
+    force_workerw_for_static: bool,
+) -> WallpaperMode {
     match wallpaper_type {
         WallpaperType::Image => {
-            if let WallpaperSource::File(path) = source {
-                if native_wallpaper::is_native_supported(path) {
-                    return WallpaperMode::Native;
+            if !force_workerw_for_static {
+                if let WallpaperSource::File(path) = source {
+                    if native_wallpaper::is_native_supported(path) {
+                        return WallpaperMode::Native;
+                    }
                 }
             }
             WallpaperMode::WorkerW
@@ -186,6 +202,21 @@ mod tests {
         let source = WallpaperSource::File("test.jpg".to_string());
         let mode = determine_wallpaper_mode(&source, WallpaperType::Image);
         assert_eq!(mode, WallpaperMode::Native);
+    }
+
+    #[test]
+    fn determine_mode_multi_display_routes_native_formats_to_workerw() {
+        let source = WallpaperSource::File("test.jpg".to_string());
+        assert_eq!(
+            determine_wallpaper_mode_with_workerw_override(&source, WallpaperType::Image, true),
+            WallpaperMode::WorkerW,
+            "多显示器下静态图必须走 WorkerW 才能按屏独立/跨屏统一定位"
+        );
+        assert_eq!(
+            determine_wallpaper_mode_with_workerw_override(&source, WallpaperType::Image, false),
+            WallpaperMode::Native,
+            "单显示器继续使用零资源 Native 路径"
+        );
     }
 
     #[test]

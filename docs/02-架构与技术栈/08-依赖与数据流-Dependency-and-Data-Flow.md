@@ -276,9 +276,9 @@ MirrorStar 采用三类跨进程通信通道（两套命名管道 + 一套 stdio
 | **全屏检测通知** | SetWinEventHook 回调 + 500ms QUNS 轻量探针 → `PauseReason` 位图 |
 | **配置变更通知** | notify crate（500ms 防抖）→ `on_config_changed` → emit + `scheduler.wake` |
 | **暂停/恢复控制** | PauseSender 快速通道（短暂持 engine 锁定位 sender，mpsc 直投渲染线程） |
-| **子进程异常退出** | 退出监听（`spawn_proc_exit_monitor`）识别并通知引擎；Web 不自动 respawn |
+| **子进程异常退出** | 退出监听（`spawn_proc_exit_monitor`）同步共享状态与渲染器 `state()`/`hwnd()` 为终止态并通知引擎；`liveness_watchdog` 下一轮经 `heal_terminated_renderer` 重建（60s 冷却） |
 | **视频停滞自愈** | `platform/liveness_watchdog` 周期采样 `time-pos`，停滞时调用 `heal_stalled_renderer` 分级自愈（terminate → 重建） |
-| **UI 事件转发** | 壳侧 `FORWARDED_EVENTS`（14 个）经 `ui_process::bridge` 转 `ui_proto` Event |
+| **UI 事件转发** | 壳侧 `FORWARDED_EVENTS`（15 个，含 `units-changed`）经 `ui_process::bridge` 转 `ui_proto` Event |
 
 ### 3.2 关键设计说明
 
@@ -288,7 +288,7 @@ MirrorStar 采用三类跨进程通信通道（两套命名管道 + 一套 stdio
 
 3. **PauseSender 快速通道**：短暂持 engine 锁定位 sender 后，经 mpsc 直接投递暂停/恢复/音量命令，避免高优先级操作等待渲染器处理/IPC 往返，降低响应延迟。
 
-4. **崩溃恢复与自愈**：Web 子进程异常退出由退出监听（`spawn_proc_exit_monitor`）识别并通知引擎，**不自动 respawn**；视频播放停滞由 liveness watchdog 周期检测后分级自愈（`heal_stalled_renderer` 重建渲染器）。主进程崩溃时，UI / mpv / wp-proc 子进程由 Windows Job Object 随父进程回收，无需独立看门狗进程。
+4. **崩溃恢复与自愈**：mpv / wp-proc 子进程异常退出由退出监听（`spawn_proc_exit_monitor`）同步渲染器状态为 `Terminated`（`hwnd()` 返回 `None`）并通知引擎；liveness watchdog 下一轮（≤5s）识别 `Terminated` 渲染器并经 `heal_terminated_renderer` 重建（与停滞自愈共用 60s 冷却及暂停/纯模式/换槽/退出跳过条件）；视频播放停滞由 liveness watchdog 周期检测后分级自愈（`heal_stalled_renderer` 重建渲染器）。主进程崩溃时，UI / mpv / wp-proc 子进程由 Windows Job Object 随父进程回收，无需独立看门狗进程。
 
 ***
 

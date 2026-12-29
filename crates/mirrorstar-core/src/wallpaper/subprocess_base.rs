@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, HWND};
@@ -112,6 +113,13 @@ pub struct SubprocessRendererBase {
     pub(crate) state: WallpaperState,
     /// 子进程窗口句柄
     pub(crate) hwnd: Option<HWND>,
+    /// 子进程异常退出标记（SD-07）。
+    ///
+    /// 退出监听线程在非 `terminate()` 触发（崩溃 / 被杀）时置位；[`Self::state`] /
+    /// [`Self::hwnd`] 据此对外呈现 `Terminated` / 无窗口，避免引擎侧仍把死渲染器当作
+    /// Playing（`same_target` 短路 / 桌面自愈跳过 / 恢复只发 Resume）。`set_state` 写回
+    /// 非 `Terminated` 状态（`play` / revive）时复位。
+    pub(crate) abnormal_exit: Arc<AtomicBool>,
     /// 缩放模式
     pub(crate) scaling_mode: ScalingMode,
     /// IPC 管道名称
@@ -153,6 +161,7 @@ impl SubprocessRendererBase {
             process: ProcessManager::new(executable),
             state: WallpaperState::Initializing,
             hwnd: None,
+            abnormal_exit: Arc::new(AtomicBool::new(false)),
             scaling_mode,
             pipe_name,
             pause_sender: None,
@@ -216,17 +225,35 @@ impl SubprocessRendererBase {
     }
 
     /// 获取壁纸窗口句柄
+    ///
+    /// 子进程异常退出后窗口已随进程销毁，返回 `None`（SD-07），使桌面自愈 / 纯模式
+    /// 进入等路径按「无窗口」处理并重建，而不是继续使用失效句柄。
     pub fn hwnd(&self) -> Option<HWND> {
+        if self.abnormal_exit.load(Ordering::Acquire) {
+            return None;
+        }
         self.hwnd
     }
 
     /// 获取当前壁纸状态
+    ///
+    /// 子进程异常退出后对外呈现 `Terminated`（SD-07），使引擎侧 `same_target` /
+    /// 存活看护 / 恢复路径与 `PauseSender` 共享状态看到一致的死亡态。
     pub fn state(&self) -> WallpaperState {
+        if self.abnormal_exit.load(Ordering::Acquire) {
+            return WallpaperState::Terminated;
+        }
         self.state
     }
 
     /// 设置状态
+    ///
+    /// 写回非 `Terminated` 状态（`play` / revive 重新进入播放态）时清除异常退出标记；
+    /// 否则 `state()` / `hwnd()` 会继续对外呈现已终止。
     pub fn set_state(&mut self, state: WallpaperState) {
+        if state != WallpaperState::Terminated {
+            self.abnormal_exit.store(false, Ordering::Release);
+        }
         self.state = state;
     }
 
@@ -331,7 +358,7 @@ impl SubprocessRendererBase {
     ///
     /// 正常退出路径：`terminate()` 先置 Terminated，再请求/等待子进程退出；
     /// 监听线程读到 Terminated 后不发通知。异常退出（state != Terminated）时
-    /// 更新共享状态为 Terminated 并通知前端。
+    /// 更新共享状态为 Terminated、置位 `abnormal_exit` 并通知前端。
     ///
     /// `abnormal_exit_msg` / `renderer_name` 仅用于保留各渲染器的日志文案。
     pub fn spawn_exit_monitor(
@@ -346,6 +373,7 @@ impl SubprocessRendererBase {
             // 使用 OwnedProcHandle RAII 包装器：spawn 失败时闭包被 drop，包装器自动
             // 调用 CloseHandle，不泄漏句柄；pause 通道已建立成功，仅 warn 不返回 None。
             let owned = OwnedProcHandle::new(proc_handle);
+            let abnormal_exit = Arc::clone(&self.abnormal_exit);
             spawn_proc_exit_monitor(owned, move || {
                 // 检查是否为异常退出：state != Terminated 表示非 terminate() 触发
                 let state = shared_state.read().unwrap_or_else(|e| e.into_inner()).state;
@@ -356,6 +384,9 @@ impl SubprocessRendererBase {
                         "{}",
                         abnormal_exit_msg
                     );
+                    // SD-07：同步引擎侧可见状态（base.state()/hwnd()）为死亡态，
+                    // 避免 same_target 短路 / 自愈跳过 / 恢复只发 Resume。
+                    abnormal_exit.store(true, Ordering::Release);
                     // 更新共享状态为 Terminated，使 any_playing 等查询返回正确结果
                     shared_state
                         .write()
@@ -528,6 +559,30 @@ mod tests {
         assert_eq!(base.scaling_mode(), ScalingMode::Fit);
         assert_eq!(base.pipe_name(), "mirrorstar-test-pipe");
         assert!(base.process_pid().is_none());
+    }
+
+    #[test]
+    fn abnormal_exit_flag_masks_state_and_hwnd_until_state_reset() {
+        let mut base = SubprocessRendererBase::new(
+            PathBuf::from("dummy.exe"),
+            "pipe".to_string(),
+            ScalingMode::Fit,
+        );
+        base.set_state(WallpaperState::Playing);
+        base.hwnd = Some(HWND(std::ptr::dangling_mut()));
+        assert_eq!(base.state(), WallpaperState::Playing);
+        assert!(base.hwnd().is_some());
+
+        // 异常退出标记置位 → 对外呈现 Terminated / 无窗口
+        base.abnormal_exit.store(true, Ordering::Release);
+        assert_eq!(base.state(), WallpaperState::Terminated);
+        assert!(base.hwnd().is_none());
+
+        // 写回非终止态（revive / play）复位标记
+        base.set_state(WallpaperState::Playing);
+        assert!(!base.abnormal_exit.load(Ordering::Acquire));
+        assert_eq!(base.state(), WallpaperState::Playing);
+        assert!(base.hwnd().is_some());
     }
 
     #[test]

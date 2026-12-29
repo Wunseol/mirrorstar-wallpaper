@@ -21,7 +21,9 @@ use crate::wallpaper::{
 };
 use crate::MirrorStarError;
 
-pub use super::mode_dispatch::{determine_wallpaper_mode, WallpaperMode};
+pub use super::mode_dispatch::{
+    determine_wallpaper_mode, determine_wallpaper_mode_with_workerw_override, WallpaperMode,
+};
 
 /// 创建渲染器所需的配置快照（用于在 engine 锁外创建渲染器）
 ///
@@ -402,6 +404,15 @@ pub(crate) fn resolve_display_id_from(
     String::new()
 }
 
+/// 纯净模式视频临时覆盖的创建判定（纯函数，便于单测）。
+///
+/// `Span` 下各屏目标矩形都是同一个全虚拟屏；首个成功创建的临时视频覆盖已覆盖
+/// 整个虚拟桌面，其余屏继续创建只会产生重叠的重复解码/渲染窗口。`PerMonitor` /
+/// `AllSame` 仍需逐屏各建一个覆盖该屏矩形。
+fn should_create_span_video_overlay(arrangement: Arrangement, already_created: bool) -> bool {
+    !(arrangement == Arrangement::Span && already_created)
+}
+
 /// 桌面层自愈时单个渲染器窗口的健康判定结果。
 ///
 /// 由纯函数 [`classify_renderer_health`] 产生，供
@@ -503,17 +514,15 @@ impl WallpaperEngine {
         );
     }
 
-    /// 种入新建渲染器的初始播放设置（音量 / 静音 / 速度）。
-    ///
-    /// 配置为唯一真相源：所有新建渲染器路径（手动设壁纸、轮换、开机恢复、
-    /// 纯净模式临时视频覆盖窗）都通过 [`Self::renderer_config`] 读取本字段快照。
-    /// 非法速度回退 1.0（与 `VideoConfig::validate` 一致）。
-    /// 非有限音量回退默认值（NaN/Inf 会污染 WASAPI 调用）。
     /// 设置视频画质档位，并实时下发给所有活跃视频渲染器。
     ///
     /// 配置为唯一真相源：`update_config` / 配置热重载在更新 ConfigManager 后调用本方法，
-    /// 既更新新建渲染器的默认档位，也对当前播放中的 mpv 下发 `scale`/`cscale`。
+    /// 既更新新建渲染器的默认档位，也对当前播放中的 mpv 下发 `scale`/`cscale`/
+    /// `hdr-compute-peak`。相同档位直接返回（幂等）。
     pub fn set_video_quality(&mut self, quality: VideoQuality) {
+        if self.video_quality == quality {
+            return;
+        }
         self.video_quality = quality;
         for renderer in self.wallpapers.values_mut() {
             renderer.set_video_quality(quality);
@@ -572,6 +581,12 @@ impl WallpaperEngine {
         }
     }
 
+    /// 种入新建渲染器的初始播放设置（音量 / 静音 / 速度）。
+    ///
+    /// 配置为唯一真相源：所有新建渲染器路径（手动设壁纸、轮换、开机恢复、
+    /// 纯净模式临时视频覆盖窗）都通过 [`Self::renderer_config`] 读取本字段快照。
+    /// 非法速度回退 1.0（与 `VideoConfig::validate` 一致）。
+    /// 非有限音量回退默认值（NaN/Inf 会污染 WASAPI 调用）。
     pub fn set_playback_settings(&mut self, volume: f32, muted: bool, speed: f32) {
         // 非有限音量回退默认值：clamp 对 NaN 无收敛作用，NaN 会一路传到 WASAPI。
         let volume = if volume.is_finite() {
@@ -614,12 +629,66 @@ impl WallpaperEngine {
     /// 嵌入层遵循顶层 `AppConfig.arrangement`。
     pub fn set_arrangement(&mut self, arrangement: Arrangement) {
         self.arrangement = arrangement;
+        // 同步桌面活跃壁纸登记中的排列值，避免 Explorer 重启 / 桌面自愈时按旧排列回嵌。
+        let mut desktop = self.desktop.lock().unwrap_or_else(|e| e.into_inner());
+        desktop.update_active_arrangement(arrangement);
+        drop(desktop);
         tracing::info!(?arrangement, "壁纸排列方式已切换");
     }
 
     /// 读取当前壁纸排列方式（由调度器编排同步驱动）。
     pub fn arrangement(&self) -> Arrangement {
         self.arrangement
+    }
+
+    /// 多显示器拓扑下静态图片是否应强制走 WorkerW 渲染器。
+    ///
+    /// Native 使用整机 `SystemParametersInfoW` 与全局清除，无法按显示器独立设置；
+    /// 多屏时静态图片改走 WorkerW，单屏仍保留 Native 零资源路径。
+    pub fn prefer_workerw_for_static(&self) -> bool {
+        let desktop = self.desktop.lock().unwrap_or_else(|e| e.into_inner());
+        desktop.enumerate_displays().len() > 1
+    }
+
+    /// 排列切换后按新布局同步全部活跃窗口几何。
+    ///
+    /// `same_target` 短路只比较来源/类型/缩放，不包含排列与窗口几何；因此排列变化后
+    /// 即使壁纸未换，也必须把所有活跃 WorkerW 渲染器重新定位到新排列目标矩形。
+    /// 坐标计算与嵌入共用 `worker_w::calculate_embed_coords`，单屏失败仅告警不阻断其余屏。
+    pub fn sync_arrangement_geometry(&mut self) {
+        if self.wallpapers.is_empty() {
+            return;
+        }
+        let windows: Vec<(String, HWND)> = self
+            .wallpapers
+            .iter()
+            .filter_map(|(display_id, renderer)| {
+                renderer.hwnd().map(|hwnd| (display_id.clone(), hwnd))
+            })
+            .collect();
+        if windows.is_empty() {
+            return;
+        }
+        let rects = {
+            let mut desktop = self.desktop.lock().unwrap_or_else(|e| e.into_inner());
+            desktop.arrangement_window_rects(&windows, self.arrangement)
+        };
+        for (display_id, (x, y, w, h)) in rects {
+            let Some(renderer) = self.wallpapers.get_mut(&display_id) else {
+                continue;
+            };
+            if let Err(e) = renderer.set_position(x, y, w, h) {
+                tracing::warn!(
+                    display_id = %display_id,
+                    x,
+                    y,
+                    w,
+                    h,
+                    error = %e,
+                    "排列切换同步窗口几何失败，继续处理其余显示器"
+                );
+            }
+        }
     }
 
     /// 设置指定显示器的缩放模式
@@ -959,8 +1028,12 @@ impl WallpaperEngine {
         let old_mode_was_native = self.has_wallpaper(display_id)
             && self.wallpaper_mode.get(display_id) == Some(&WallpaperMode::Native);
 
-        // 新壁纸模式（纯函数，仅计算一次供职责 1/2/4 复用）
-        let mode = determine_wallpaper_mode(source, wallpaper_type);
+        // 新壁纸模式（纯函数，仅计算一次供职责 1/2/4 复用；多屏静态图强制 WorkerW）
+        let mode = determine_wallpaper_mode_with_workerw_override(
+            source,
+            wallpaper_type,
+            self.prefer_workerw_for_static(),
+        );
 
         // 职责 1：关闭现有壁纸
         // 旧 Native 壁纸的清除延后到新窗嵌入后（defer_clear_native=true 分支在
@@ -1045,10 +1118,38 @@ impl WallpaperEngine {
         wallpaper_type: WallpaperType,
         scaling_mode: ScalingMode,
     ) -> bool {
-        self.wallpaper_sources
+        let source_matches = self
+            .wallpaper_sources
             .get(display_id)
-            .is_some_and(|(s, t)| renderer_id(s, *t) == renderer_id(source, wallpaper_type))
-            && self.scaling_mode_for(display_id) == scaling_mode
+            .is_some_and(|(s, t)| renderer_id(s, *t) == renderer_id(source, wallpaper_type));
+        if !source_matches || self.scaling_mode_for(display_id) != scaling_mode {
+            return false;
+        }
+        // SD-07：已有渲染器已终止 / 窗口失效时不短路——子进程崩溃或渲染器被终止后
+        // 重设同一壁纸必须走重建，否则返回 Skipped、画面保持冻结（Native 模式无渲染器，
+        // 跳过此检查）。
+        if let Some(renderer) = self.wallpapers.get(display_id) {
+            if renderer.state() == WallpaperState::Terminated {
+                return false;
+            }
+            let hwnd_alive = renderer
+                .hwnd()
+                .is_none_or(|h| unsafe { IsWindow(h).as_bool() });
+            if !hwnd_alive {
+                return false;
+            }
+        }
+        // 静态图片在单屏↔多屏拓扑变化后 Native/WorkerW 目标模式可能变化；同图同缩放
+        // 但模式不一致时也必须重建（否则 Native 全局 SPI 或旧窗口几何会保留）。
+        if wallpaper_type == WallpaperType::Image {
+            let target_mode = determine_wallpaper_mode_with_workerw_override(
+                source,
+                wallpaper_type,
+                self.prefer_workerw_for_static(),
+            );
+            return self.wallpaper_mode.get(display_id) == Some(&target_mode);
+        }
+        true
     }
 
     /// 返回当前存在活跃壁纸（WorkerW 或原生）的全部显示器 id。
@@ -1342,7 +1443,7 @@ impl WallpaperEngine {
     /// `enter_pure_mode` 对"被全屏应用终止 / 子进程崩溃"的显示器同样需要先重建再置顶，
     /// 见 D3），行为与原内联实现**逐行一致**：
     ///
-    /// 1. `play()` 完整重启渲染器（视频渲染器在 `after_embed` 时从保存进度续播）
+    /// 1. `play()` 完整重启渲染器（视频渲染器在 `after_embed` 时通过 IPC `loadfile` 从头加载，不续播）
     /// 2. `reembed_and_register_renderer` 重新嵌入 WorkerW、执行 `after_embed`
     ///    （IPC `loadfile` 重新加载视频）并重建 PauseSender
     /// 3. 将共享状态同步为 `Playing` 并 `notify_state_changed` 通知前端 UI
@@ -1424,6 +1525,30 @@ impl WallpaperEngine {
             .collect();
         probes.sort_by(|a, b| a.0.cmp(&b.0));
         probes
+    }
+
+    /// 返回状态为 `Terminated` 的渲染器显示器 id（升序）。
+    ///
+    /// SD-07：子进程异常退出后 `state()` 已同步为 `Terminated`（见
+    /// [`crate::wallpaper::SubprocessRendererBase`]），存活看护据此识别需要重建的
+    /// 渲染器；全屏终止等有意终止由调用方（暂停位图为空判定）排除。
+    pub fn terminated_renderer_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .wallpapers
+            .iter()
+            .filter(|(_, renderer)| renderer.state() == WallpaperState::Terminated)
+            .map(|(display_id, _)| display_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// 异常退出（`Terminated`）渲染器自愈：复用 `terminate → revive` 重建链路。
+    ///
+    /// 与 [`Self::heal_stalled_renderer`] 同族（不新增渲染器逻辑）；**不触碰**
+    /// `pause_reasons` 位图，暂停语义由调用方（存活看护已确认位图为空）保证。
+    pub fn heal_terminated_renderer(&mut self, display_id: &str) -> Result<(), MirrorStarError> {
+        self.rebuild_renderer(display_id, "渲染器异常退出后重建失败")
     }
 
     /// 自愈停滞的视频渲染器（重建渲染器，复用既有"全屏终止后恢复"链路）。
@@ -2070,6 +2195,8 @@ impl WallpaperEngine {
         let display_ids: Vec<String> = self.wallpapers.keys().cloned().collect();
 
         let mut lifted: Vec<(String, HWND)> = Vec::new();
+        // Span 视频只需一个全虚拟屏临时覆盖，避免 N 块屏各建一个重叠覆盖窗。
+        let mut span_video_overlay_created = false;
         for display_id in &display_ids {
             // 无窗口（被全屏终止 / 子进程崩溃）→ 先重建渲染器再摘出（D3）
             let no_hwnd = self
@@ -2100,6 +2227,13 @@ impl WallpaperEngine {
                 self.wallpaper_sources.get(display_id),
                 Some((_, WallpaperType::Video))
             ) {
+                if !should_create_span_video_overlay(arrangement, span_video_overlay_created) {
+                    tracing::info!(
+                        display_id,
+                        "纯净壁纸模式：Span 视频已由首个全虚拟屏覆盖窗口承接，跳过重复创建"
+                    );
+                    continue;
+                }
                 // 目标矩形（复用 `pure_mode_target_rect`：Span 用虚拟屏整屏，否则取该
                 // 显示器矩形）。临时窗口初始在 +32000 离屏，不能用 GetWindowRect 取目标矩形。
                 let Some((x, y, w, h)) = self.pure_mode_target_rect(display_id, arrangement) else {
@@ -2195,6 +2329,9 @@ impl WallpaperEngine {
                     "进入纯净壁纸模式：视频改用临时渲染器覆盖（原窗口不搬动）"
                 );
                 self.pure_mode_temp.push((display_id.clone(), renderer));
+                if arrangement == Arrangement::Span {
+                    span_video_overlay_created = true;
+                }
                 continue;
             }
 
@@ -3150,6 +3287,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn span_video_overlay_created_only_once() {
+        assert!(should_create_span_video_overlay(Arrangement::Span, false));
+        assert!(!should_create_span_video_overlay(Arrangement::Span, true));
+        for arrangement in [Arrangement::PerMonitor, Arrangement::AllSame] {
+            assert!(should_create_span_video_overlay(arrangement, false));
+            assert!(
+                should_create_span_video_overlay(arrangement, true),
+                "{arrangement:?} 每屏仍需各自覆盖窗口"
+            );
+        }
+    }
+
     // ── 测试辅助 ──────────────────────────────────────────────────────────
 
     /// Mock 渲染器共享状态：记录渲染器接收到的所有调用
@@ -3159,6 +3309,7 @@ mod tests {
         interaction_mode_calls: Vec<bool>,
         passthrough_calls: Vec<bool>,
         hdr_passthrough_calls: Vec<bool>,
+        quality_calls: Vec<VideoQuality>,
         position_calls: Vec<(i32, i32, i32, i32)>,
         terminated: bool,
         played: bool,
@@ -3182,6 +3333,7 @@ mod tests {
                 interaction_mode_calls: Vec::new(),
                 passthrough_calls: Vec::new(),
                 hdr_passthrough_calls: Vec::new(),
+                quality_calls: Vec::new(),
                 position_calls: Vec::new(),
                 terminated: false,
                 played: false,
@@ -3279,6 +3431,9 @@ mod tests {
                 .unwrap()
                 .hdr_passthrough_calls
                 .push(enabled);
+        }
+        fn set_video_quality(&mut self, quality: VideoQuality) {
+            self.shared.lock().unwrap().quality_calls.push(quality);
         }
         fn create_pause_sender(&mut self, _display_id: &str) -> Option<PauseSender> {
             self.pause_sender.take()
@@ -3498,6 +3653,53 @@ mod tests {
             crate::wallpaper::gif_decode::DEFAULT_MAX_GIF_MEMORY_MB
         );
         assert!(!config.video_hdr_passthrough, "HDR 直通默认应为关闭");
+    }
+
+    // ========== set_video_quality 幂等测试 ==========
+
+    #[test]
+    fn set_video_quality_same_value_skips_renderers() {
+        let mut engine = create_test_engine();
+        let shared = insert_mock_video(&mut engine, "monitor_video");
+        assert_eq!(
+            engine.video_quality,
+            VideoQuality::Balanced,
+            "引擎初始画质为默认均衡档"
+        );
+
+        // 同档位重复下发：不触达渲染器。
+        engine.set_video_quality(VideoQuality::Balanced);
+        assert!(
+            shared.lock().unwrap().quality_calls.is_empty(),
+            "相同档位不应调用渲染器 set_video_quality"
+        );
+    }
+
+    #[test]
+    fn set_video_quality_change_notifies_each_renderer_once() {
+        let mut engine = create_test_engine();
+        let first = insert_mock_video(&mut engine, "monitor_video_1");
+        let second = insert_mock_video(&mut engine, "monitor_video_2");
+
+        engine.set_video_quality(VideoQuality::Quality);
+        assert_eq!(engine.video_quality, VideoQuality::Quality);
+        for shared in [&first, &second] {
+            assert_eq!(
+                shared.lock().unwrap().quality_calls,
+                vec![VideoQuality::Quality],
+                "档位变化时每个活跃渲染器只应收到一次下发"
+            );
+        }
+
+        // 再次以同一目标值调用：不重复下发。
+        engine.set_video_quality(VideoQuality::Quality);
+        for shared in [&first, &second] {
+            assert_eq!(
+                shared.lock().unwrap().quality_calls,
+                vec![VideoQuality::Quality],
+                "同值重复调用不应再次下发"
+            );
+        }
     }
 
     // ========== set_playback_settings 测试 ==========
@@ -4709,6 +4911,38 @@ mod tests {
         let new_src = WallpaperSource::File("C:/w/other.mp4".to_string());
         assert!(!eng.same_target("d1", &new_src, WallpaperType::Video, ScalingMode::default()));
         assert!(!eng.same_target("d2", &old_src, WallpaperType::Video, ScalingMode::default()));
+    }
+
+    #[test]
+    fn same_target_false_when_renderer_terminated() {
+        // SD-07：同图同缩放但渲染器已 Terminated（异常退出 / 被终止）→ 不得短路，
+        // 必须重建，否则重设同一壁纸返回 Skipped、画面保持冻结。
+        let mut eng = create_test_engine();
+        let src = WallpaperSource::File("C:/w/scene.mp4".to_string());
+        let (old, shared) = MockRenderer::new();
+        eng.register_renderer_maps(Box::new(old), "d1", &src, WallpaperType::Video);
+        eng.wallpaper_scaling_modes
+            .insert("d1".to_string(), ScalingMode::Fit);
+        shared.lock().unwrap().state = WallpaperState::Terminated;
+
+        assert!(!eng.same_target("d1", &src, WallpaperType::Video, ScalingMode::Fit));
+    }
+
+    #[test]
+    fn terminated_renderer_ids_lists_only_terminated_sorted() {
+        // SD-07：存活看护据 terminated_renderer_ids 识别异常退出渲染器（升序、仅 Terminated）。
+        let mut eng = create_test_engine();
+        let src = WallpaperSource::File("C:/w/scene.mp4".to_string());
+        let (r_b, shared_b) = MockRenderer::new();
+        eng.register_renderer_maps(Box::new(r_b), "d2", &src, WallpaperType::Video);
+        let (r_a, _shared_a) = MockRenderer::new();
+        eng.register_renderer_maps(Box::new(r_a), "d1", &src, WallpaperType::Video);
+        shared_b.lock().unwrap().state = WallpaperState::Terminated;
+
+        assert_eq!(eng.terminated_renderer_ids(), vec!["d2".to_string()]);
+
+        shared_b.lock().unwrap().state = WallpaperState::Playing;
+        assert!(eng.terminated_renderer_ids().is_empty());
     }
 
     #[test]

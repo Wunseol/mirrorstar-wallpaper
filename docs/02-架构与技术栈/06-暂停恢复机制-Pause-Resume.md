@@ -454,6 +454,7 @@ MirrorStar 使用 `PauseReason(pub u8)` 位图协调多个暂停来源（`crates
 - **`pause_all_fast(reason)`**：锁内先 `*reasons |= reason`（set bit，关闭 TOCTOU 窗口）。仅当位图**此前为空**时才向所有 `PauseSender` 发送 `PauseCommand::Pause`；已有其他 reason 时只 set bit，不重复发 Pause。
 - **`resume_all_fast(reason)`**：仅 `*reasons &= !reason`（clear 指定 bit）。若其他 reason 仍活跃（位图非空），不发 Resume；**位图清空时向所有 `PauseSender` 发送 `Resume`**——即使此前未由本 reason 置位（如部分失败/位图丢失），也发送一次幂等 `Resume` 兜底自愈（W-004）。清空时对 `Terminated` 的视频/网页渲染器调用 `revive_terminated`（`play()` + 重嵌 + `after_embed`）。
 - **部分失败不回滚 bit**：保证已成功暂停的渲染器仍能被 `resume_all_fast` 恢复。
+- **UI 恢复解除托盘暂停（SD-50）**：`resume_wallpaper` 在 `TRAY` 位仍置位时走 `resume_all_fast(PauseReason::TRAY)`：清 `TRAY` 位（位图清空时向全部 sender 发 Resume——托盘暂停是全局的），同步 `tray_paused` 与托盘菜单文本（"暂停壁纸"）并 `scheduler.wake.notify_waiters()` 重算 deadline；若其他暂停原因（全屏 / 电池）仍活跃则只清 `TRAY` 位不发 Resume。避免「托盘暂停 → UI 恢复」后 `TRAY` 位永久残留导致定时轮换停摆、全屏暂停失效与托盘文本错位。
 - `FULLSCREEN_WAS` / `POWER_WAS_ON_BATTERY` 只是**事件状态标志**（防重复触发、记录"此前是否已处置过"），**不替代 PauseReason 位图**；暂停/恢复的协调语义以位图为准。
 
 ### 2.1 电池供电监测
