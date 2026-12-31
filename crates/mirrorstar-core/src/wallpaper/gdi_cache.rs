@@ -1,3 +1,8 @@
+//! GDI 双缓冲缓存：封装内存 DC 与位图的创建、重建和销毁。
+//!
+//! Image / GIF 渲染器在 WM_PAINT 时复用同一组 GDI 对象，避免每帧重建；
+//! `destroy()` 幂等，可同时在 WM_DESTROY 与 Drop 中调用。
+
 use crate::MirrorStarError;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject,

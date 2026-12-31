@@ -1,3 +1,9 @@
+//! 网页壁纸渲染器（wp-proc 子进程 + WebView2）。
+//!
+//! 通过 `WpProcIpcClient` 连接 wp-proc 命名管道启动并控制网页壁纸，复用
+//! `SubprocessRendererBase` 的进程管理、异常退出监听与窗口查找；`terminate`
+//! 确认子进程退出后回收本实例的 WebView2 UserDataFolder。
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 

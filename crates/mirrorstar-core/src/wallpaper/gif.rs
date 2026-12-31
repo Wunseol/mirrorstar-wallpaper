@@ -1,3 +1,10 @@
+//! GIF 壁纸渲染器。
+//!
+//! 专用窗口线程（`gif_wallpaper_thread`）承载窗口消息循环：WM_TIMER 按帧延迟
+//! 推进当前帧并触发重绘，WM_PAINT 经 `gdi_base` 双缓冲绘制像素；帧解码与内存
+//! 策略委托 `gif_decode` / `gif_memory`。暂停/恢复/速度等控制经 mpsc 命令
+//! （`GifCommand`）与 `PauseSender` 送达壁纸线程。
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock, RwLock};

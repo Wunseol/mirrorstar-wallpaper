@@ -1,3 +1,13 @@
+//! GDI 渲染器公共基础设施（Image / GIF 共用）。
+//!
+//! 提供：
+//! - 壁纸窗口类注册与创建、几何初始化（`register_window_class_once` /
+//!   `create_wallpaper_window` / `get_initial_window_rect`）
+//! - 双缓冲绘制（像素版 `paint_with_double_buffer` 与 HBITMAP 版
+//!   `paint_image_with_double_buffer`）及其公共准备阶段
+//! - `GdiRendererBase`（hwnd / 线程句柄 / 缩放模式 / 状态 / pause sender）
+//! - GDI pause 转发线程（`spawn_pause_forwarder` / `create_gdi_pause_sender`）
+
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock, RwLock};
 

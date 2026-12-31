@@ -1,3 +1,12 @@
+//! GIF 帧解码。
+//!
+//! - 全量 / 流式窗口解码（`decode_gif_inner` + `decode_gif_streaming` /
+//!   `decode_gif_with_cancel_streaming`）：按内存预算限制帧数，流式窗口外的帧
+//!   仅保留元数据、清空像素以压低峰值内存
+//! - 单帧游标解码（`decode_single_frame_with_cursor`）：流式窗口下按需恢复像素
+//! - 帧降采样与延迟处理（`process_gif_frame` / `frame_delay_ms`），以及流式窗口
+//!   判定 `is_outside_streaming_window`
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::MirrorStarError;
@@ -77,7 +86,9 @@ pub(crate) fn decode_gif_streaming(
 }
 
 /// v18: 判断帧索引是否在流式窗口外（应清空像素以限制峰值内存）。
-fn is_outside_streaming_window(frame_idx: usize, center: usize) -> bool {
+///
+/// 供 `gif_memory::apply_streaming_window` 复用同一窗口判定（R-19）。
+pub(crate) fn is_outside_streaming_window(frame_idx: usize, center: usize) -> bool {
     let half = STREAMING_WINDOW_HALF;
     let win_start = center.saturating_sub(half);
     let win_end = center + half + 1; // exclusive

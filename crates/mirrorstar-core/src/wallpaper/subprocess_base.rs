@@ -1,3 +1,10 @@
+//! 子进程渲染器公共基类（Video / Web 共用）。
+//!
+//! 管理子进程句柄（JobObject / OwnedProcHandle）、异常退出检测与状态遮蔽、
+//! 退出监听线程（`spawn_exit_monitor`）、WorkerW 嵌入属性
+//! （`WALLPAPER_WINDOW_PROP`）以及按窗口标题 / 类名轮询查找子进程窗口
+//! （`find_window_by_title` / `find_window_by_class`）。
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -445,33 +452,46 @@ impl SubprocessRendererBase {
     ///
     /// 轮询 `WINDOW_FIND_RETRIES` 次，每次间隔 `WINDOW_FIND_INTERVAL_MS`ms（最大 2 秒）。
     /// `title` 不含 NUL 终止符，本函数内部自动追加。
+    /// 轮询查找窗口：最多重试 `WINDOW_FIND_RETRIES` 次，每次间隔
+    /// `WINDOW_FIND_INTERVAL_MS`ms（最大 2 秒），`find_once` 返回 `Some` 即命中。
+    fn poll_find_window(mut find_once: impl FnMut() -> Option<HWND>) -> Option<HWND> {
+        for _ in 0..WINDOW_FIND_RETRIES {
+            // 20 * 100ms = 2 秒
+            if let Some(hwnd) = find_once() {
+                return Some(hwnd);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(WINDOW_FIND_INTERVAL_MS));
+        }
+        None
+    }
+
+    /// 校验顶层窗口 PID 是否与目标子进程一致（读取 PID 失败按不匹配处理）。
+    fn window_belongs_to_pid(hwnd: HWND, pid: u32) -> bool {
+        let mut window_pid: u32 = 0;
+        // SAFETY: GetWindowThreadProcessId 仅写入 window_pid 局部变量；
+        // hwnd 由调用方保证为非空/非无效窗口句柄。
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut window_pid)) };
+        window_pid == pid
+    }
+
     pub fn find_window_by_title(pid: u32, title: &str) -> Option<HWND> {
         let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
 
-        for _ in 0..WINDOW_FIND_RETRIES {
-            // 20 * 100ms = 2 秒
+        Self::poll_find_window(|| {
             // SAFETY: FindWindowW 仅按标题字符串查找顶层窗口，不操作调用方内存。
             // title_wide 以 NUL 结尾，PCWSTR 读取有效。此 unsafe 调用迁移自
             // VideoRenderer::find_mpv_window 与 WebRenderer::find_web_window，行为不变。
-            let hwnd = unsafe { FindWindowW(None, windows::core::PCWSTR(title_wide.as_ptr())) };
-
-            if let Ok(hwnd) = hwnd {
-                if hwnd != HWND::default() && !hwnd.is_invalid() {
-                    // 验证 PID 匹配，避免捕获同标题的其他进程窗口
-                    let mut window_pid: u32 = 0;
-                    // SAFETY: GetWindowThreadProcessId 仅写入 window_pid 局部变量，
-                    // hwnd 由 FindWindowW 返回且已校验非空/非无效。迁移自原实现。
-                    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut window_pid)) };
-                    if window_pid == pid {
-                        return Some(hwnd);
-                    }
-                }
+            let Ok(hwnd) =
+                (unsafe { FindWindowW(None, windows::core::PCWSTR(title_wide.as_ptr())) })
+            else {
+                return None;
+            };
+            if hwnd == HWND::default() || hwnd.is_invalid() {
+                return None;
             }
-
-            std::thread::sleep(std::time::Duration::from_millis(WINDOW_FIND_INTERVAL_MS));
-        }
-
-        None
+            // 验证 PID 匹配，避免捕获同标题的其他进程窗口
+            Self::window_belongs_to_pid(hwnd, pid).then_some(hwnd)
+        })
     }
 
     /// 通过窗口类名查找子进程窗口，并验证 PID 匹配
@@ -491,10 +511,9 @@ impl SubprocessRendererBase {
             .chain(std::iter::once(0))
             .collect();
 
-        for _ in 0..WINDOW_FIND_RETRIES {
-            // 20 * 100ms = 2 秒
+        Self::poll_find_window(|| {
             // 枚举所有匹配类名的顶层窗口，找到 PID 匹配的那个
-            // SAFETY: FindWindowExW(parent=NULL, child_after=NULL, class, title=NULL)
+            // SAFETY: FindWindowExW(parent=NULL, child_after=hwnd_prev, class, title=NULL)
             // 查找顶层窗口，仅读取 class_wide 字符串，不操作调用方内存。
             // class_wide 以 NUL 结尾，PCWSTR 读取有效。
             let mut hwnd_prev = HWND::default();
@@ -516,22 +535,15 @@ impl SubprocessRendererBase {
                 }
 
                 // 验证 PID 匹配
-                let mut window_pid: u32 = 0;
-                // SAFETY: GetWindowThreadProcessId 仅写入 window_pid 局部变量，
-                // hwnd 由 FindWindowExW 返回且已校验非空/非无效。
-                let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut window_pid)) };
-                if window_pid == pid {
+                if Self::window_belongs_to_pid(hwnd, pid) {
                     return Some(hwnd);
                 }
 
                 // 推进到下一个同类窗口继续枚举
                 hwnd_prev = hwnd;
             }
-
-            std::thread::sleep(std::time::Duration::from_millis(WINDOW_FIND_INTERVAL_MS));
-        }
-
-        None
+            None
+        })
     }
 }
 

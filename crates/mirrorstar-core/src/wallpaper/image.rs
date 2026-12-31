@@ -1,3 +1,9 @@
+//! 静态图片壁纸渲染器。
+//!
+//! 加载图片并按屏幕尺寸降采样，在专用窗口线程上通过 GDI 双缓冲绘制；暂停时
+//! 释放像素数据以节省内存，恢复时按需重新加载。带原子交换（DR-33）首帧就绪
+//! 标志 `first_frame_ready`，供换槽前等待首帧绘制完成。
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock, RwLock};

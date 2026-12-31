@@ -1,3 +1,13 @@
+//! 壁纸引擎核心 `WallpaperEngine`：活跃渲染器注册表与全生命周期编排。
+//!
+//! 主要职责：
+//! - 壁纸设置 / 关闭 / 三阶段切换与原子交换（prepare → embed → 首帧就绪 → commit）
+//! - 模式判定与缩放 / 暂停 / 音量 / 静音 / 速度状态同步，排列变化时重排窗口
+//! - 桌面层健康检查与自愈（Explorer 重启、窗口失效重建）
+//! - 纯净壁纸模式（`pure_mode`）进入 / 退出与临时覆盖渲染器
+//!
+//! 锁顺序约定：engine 锁 → 内部锁 → desktop 锁；锁中毒恢复策略见 `WallpaperEngine` 文档。
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1394,19 +1404,17 @@ impl WallpaperEngine {
         }
     }
 
-    /// 嵌入 WorkerW 渲染器并记录状态
+    /// 将渲染器嵌入 WorkerW 并按需执行 `after_embed` 钩子；任一步失败即回滚终止渲染器。
     ///
-    /// 封装 WorkerW 嵌入的公共逻辑：
-    /// 1. 获取 desktop 锁嵌入壁纸窗口
-    /// 2. 嵌入失败时回滚（terminate 渲染器）
-    /// 3. 记录 wallpaper_mode、wallpaper_sources、wallpapers
-    /// 4. 将 PauseSender 注册到 self.pause_senders（原生壁纸返回 None 时不注册）
-    pub fn embed_and_register_renderer(
-        &mut self,
-        mut renderer: Box<dyn WallpaperRenderer>,
+    /// 供 [`Self::embed_and_register_renderer`] 与 [`Self::reembed_and_register_renderer`]
+    /// 共用：原生壁纸（`hwnd()` 为 `None`）跳过嵌入步骤；`context` 仅用于失败日志
+    ///（`"嵌入"` / `"reembed"`）。返回 `Err` 时渲染器已被 `terminate`（terminate 自身
+    /// 失败只记录 warn，不覆盖原始错误）。
+    fn embed_and_trigger_after_embed(
+        &self,
+        renderer: &mut dyn WallpaperRenderer,
         display_id: &str,
-        source: &WallpaperSource,
-        wallpaper_type: WallpaperType,
+        context: &'static str,
     ) -> Result<(), MirrorStarError> {
         if let Some(hwnd) = renderer.hwnd() {
             let embed_result = {
@@ -1419,7 +1427,7 @@ impl WallpaperEngine {
                 if let Err(terminate_err) = renderer.terminate() {
                     tracing::warn!(
                         error = %terminate_err,
-                        "嵌入失败后回滚终止渲染器也失败（错误已被原始嵌入错误覆盖）"
+                        "{context}失败后回滚终止渲染器也失败（错误已被原始嵌入错误覆盖）"
                     );
                 }
                 return Err(e);
@@ -1439,14 +1447,37 @@ impl WallpaperEngine {
             tracing::error!(
                 error = %e,
                 display_id,
+                context,
                 "after_embed 钩子执行失败（嵌入后加载视频失败），回滚终止渲染器"
             );
             if let Err(terminate_err) = renderer.terminate() {
-                tracing::warn!(error = %terminate_err, "after_embed 失败后回滚终止渲染器也失败");
+                tracing::warn!(
+                    error = %terminate_err,
+                    context,
+                    "after_embed 失败后回滚终止渲染器也失败"
+                );
             }
             return Err(e);
         }
 
+        Ok(())
+    }
+
+    /// 嵌入 WorkerW 渲染器并记录状态
+    ///
+    /// 封装 WorkerW 嵌入的公共逻辑：
+    /// 1. 获取 desktop 锁嵌入壁纸窗口
+    /// 2. 嵌入失败时回滚（terminate 渲染器）
+    /// 3. 记录 wallpaper_mode、wallpaper_sources、wallpapers
+    /// 4. 将 PauseSender 注册到 self.pause_senders（原生壁纸返回 None 时不注册）
+    pub fn embed_and_register_renderer(
+        &mut self,
+        mut renderer: Box<dyn WallpaperRenderer>,
+        display_id: &str,
+        source: &WallpaperSource,
+        wallpaper_type: WallpaperType,
+    ) -> Result<(), MirrorStarError> {
+        self.embed_and_trigger_after_embed(&mut *renderer, display_id, "嵌入")?;
         self.register_renderer_maps(renderer, display_id, source, wallpaper_type);
         Ok(())
     }
@@ -1478,41 +1509,9 @@ impl WallpaperEngine {
             ))
         })?;
 
-        // 1. 重新嵌入 WorkerW 壁纸层（与 embed_and_register_renderer 一致；
-        //    原生图片 hwnd=None 时跳过，不视为失败）
-        if let Some(hwnd) = renderer.hwnd() {
-            let embed_result = {
-                let mut desktop = self.desktop.lock().map_err(|e| {
-                    MirrorStarError::DesktopIntegration(format!("获取桌面集成器锁失败: {}", e))
-                })?;
-                desktop.embed_wallpaper(hwnd, display_id, self.arrangement)
-            };
-            if let Err(e) = embed_result {
-                if let Err(terminate_err) = renderer.terminate() {
-                    tracing::warn!(
-                        error = %terminate_err,
-                        "reembed 失败后回滚终止渲染器也失败（错误已被原始嵌入错误覆盖）"
-                    );
-                }
-                self.wallpapers.insert(display_id.to_string(), renderer);
-                return Err(e);
-            }
-        }
-
-        // 2. after_embed 钩子：视频渲染器从头 loadfile 加载视频（不再续播，见 video.rs after_embed 注释）；
-        //    网页渲染器为 no-op；其他渲染器使用 trait 默认实现（Ok）。
-        if let Err(e) = renderer.after_embed() {
-            tracing::error!(
-                error = %e,
-                display_id,
-                "reembed after_embed 钩子执行失败（嵌入后加载视频失败），回滚终止渲染器"
-            );
-            if let Err(terminate_err) = renderer.terminate() {
-                tracing::warn!(
-                    error = %terminate_err,
-                    "reembed after_embed 失败后回滚终止渲染器也失败"
-                );
-            }
+        // 1-2. 重新嵌入 WorkerW 壁纸层并执行 after_embed 钩子（原生图片 hwnd=None 时
+        //      跳过嵌入；失败时渲染器已被终止，放回 wallpapers 保持 engine 状态一致）。
+        if let Err(e) = self.embed_and_trigger_after_embed(&mut *renderer, display_id, "reembed") {
             self.wallpapers.insert(display_id.to_string(), renderer);
             return Err(e);
         }

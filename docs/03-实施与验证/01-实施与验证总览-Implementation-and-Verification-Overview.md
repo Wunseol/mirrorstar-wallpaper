@@ -38,7 +38,7 @@
 graph LR
     P3[P3: Web 壁纸子进程 ✅] --> P4[P4: 体验优化 ✅]
     P4 --> P2[P2: 架构优化与清理 ✅]
-    P2 --> P5[P5: 打包发布 ✅ 已打包 0.1.9（2026-12-10）]
+    P2 --> P5[P5: 打包发布 ✅ 已打包 0.1.10（2026-12-31）]
     P5 --> P6[P6: 主窗口原生 UI 重构 ✅]
 
     style P3 fill:#4CAF50,color:#fff
@@ -63,7 +63,7 @@ graph LR
 | Phase 3 | Web 壁纸子进程 | ✅ 已完成 |
 | Phase 4 | 体验优化 | ✅ 已完成 |
 | Phase 2 | 架构优化与代码清理 | ✅ 已完成 |
-| Phase 5 | 打包发布 | ✅ 已打包 0.1.9（2026-12-10） |
+| Phase 5 | 打包发布 | ✅ 已打包 0.1.10（2026-12-31） |
 | Phase 6 | 主窗口原生 UI 重构 | ✅ 已完成 |
 | Phase 1 | 前端 UI 补全 | ⚫ 已废弃（历史，能力迁至 Phase 6） |
 
@@ -98,12 +98,12 @@ graph LR
 - 托盘菜单增加「暂停/恢复壁纸」快捷项，文本随状态动态切换。
 - 配置校验、GIF 内存策略、进程/管道会话清理等多项重构。
 
-**Phase 5：打包发布 ✅ 已打包 0.1.9（2026-12-10）**
+**Phase 5：打包发布 ✅ 已打包 0.1.10（2026-12-31）**
 
 - `bundle.targets = ["nsis"]`；资源捆绑 `mpv.exe` 与 `mirrorstar-ui.exe`；图标/标识配置就绪。
 - 发布由本地执行 `cargo tauri build` 打包 NSIS 安装包后人工发布（不依赖 Node/npm）。
-- 0.1.9 NSIS 安装包已生成：`target/release/bundle/nsis/MirrorStar Wallpaper_0.1.9_x64-setup.exe`（2026-12-10，`cargo clean` 后全量重建）。
-- 历史记录：0.1.8 安装包为 `target/release/bundle/nsis/MirrorStar Wallpaper_0.1.8_x64-setup.exe`（2026-12-03），已被 0.1.9 替换。
+- 0.1.10 NSIS 安装包已生成：`target/release/bundle/nsis/MirrorStar Wallpaper_0.1.10_x64-setup.exe`（2026-12-31，`cargo clean` 后全量重建）。
+- 历史记录：0.1.9 安装包为 `target/release/bundle/nsis/MirrorStar Wallpaper_0.1.9_x64-setup.exe`（2026-12-11），已被 0.1.10 替换。
 - 待办：正式发布（发布渠道与时间待定）。
 
 **Phase 6：主窗口原生 UI 重构 ✅**
@@ -137,7 +137,7 @@ graph LR
 | Web 壁纸子进程 | ✅ 已实现 | 壳 `--wp-proc` 模式（`mirrorstar-wp-proc` 库 crate）+ `WpProcIpcClient` + `WebRenderer` |
 | 主窗口原生 UI | ✅ 已实现 | `crates/mirrorstar-ui/`（Slint）虚拟化网格、设置、四类预览、键盘/拖放交互 |
 | 壁纸轮换调度 | ✅ 已实现 | 调度器与多屏排列（`mirrorstar-core/src/scheduler/`，壳侧 `scheduler.rs`） |
-| 打包发布 | ✅ 已打包 0.1.9（2026-12-10），正式发布待定 | NSIS 安装包 + 资源捆绑，产物 `target/release/bundle/nsis/MirrorStar Wallpaper_0.1.9_x64-setup.exe` |
+| 打包发布 | ✅ 已打包 0.1.10（2026-12-31），正式发布待定 | NSIS 安装包 + 资源捆绑，产物 `target/release/bundle/nsis/MirrorStar Wallpaper_0.1.10_x64-setup.exe` |
 
 > 各模块的职责与规模细节见 [模块设计](../02-架构与技术栈/02-模块设计-Module-Design.md) 与 [项目目录结构](./03-项目目录结构-Project-Structure.md)。
 
@@ -179,6 +179,8 @@ graph LR
 > **入口收敛阶段 3（2026-12-31）**：超大文件内联测试拆分——`wallpaper/manager.rs`（→ `manager/tests.rs`）、`wallpaper/video.rs`（→ `video/tests.rs`）、`config/manager.rs`（→ `manager/tests.rs`）、`scheduler.rs`（→ `scheduler/tests.rs`）、`store.rs`（→ `store/tests.rs`），保持测试名与私有访问不变、测试数量一致（core 835 / UI 207 / 壳 276 / wp-proc 132 全部通过）；`normalize_path_key` 与 `normalize_path_for_compare` 明确职责差异（库条目路径键 vs 开机首帧父目录比较）并补差异测试；`scheduler::tests` 源码契约测试改用压缩空白匹配，消除拆分前 `include_str!` 包含测试自身造成的弱断言。验证：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace -- --skip mpv_backend_` 通过。未覆盖的真机硬件/环境项与既有基线一致：全屏游戏、音频设备缺失、电池供电切换、HDR 实机、多屏热插拔、GIF/Web 壁纸、纯净壁纸模式（本次 dev 冒烟集中覆盖 5 个本地视频壁纸的单屏场景，其余为自动化单测覆盖）。
 >
 > **入口收敛补充清理（2026-12-31 第二轮）**：继续清理剩余可安全处理的遗留结构项——移除 `SetWallpaperPending` 恒假 `clear_native` 与无消费 `mode` 字段（W-012 / O-1）；`prepare_atomic_swap` 签名收敛为 `(display_id)`（D-6）；移除 `RendererConfig` 无生产读取的 `arrangement` 字段（D-5）；抽取 `construct_renderer` 的原生壁纸按需清除 helper（R-7）与 `fast_path::lock_pause_reasons` 锁中毒 helper（R-9）；删除 `GdiRendererBase` / `SubprocessRendererBase` 仅测试调用的 `scaling_mode()` getter（D-7 / D-8）；core 共享 `WALLPAPER_WINDOW_PROP` 常量（R-26）；清理引用已删除同步 `set_wallpaper` 路径与过期 TODO 的注释。仍保留的中高风险项（R-4 `embed_and_register_renderer` / `reembed_and_register_renderer` 近乎重复、R-8 单屏 pause/resume 同构、R-12、R-13~R-25 渲染器生命周期 / GIF 内存 / 终结监听重复）属于行为敏感重构，暂不冒险合并。验证：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace -- --skip mpv_backend_` 全部通过（core 835 / UI 207 / 壳 276 / wp-proc 132）；dev 冒烟复验启动原子交换、暂停/恢复、缩放切换 填充↔适应（走共享编排 Atomic 原子交换，旧 mpv 正常终止、新 mpv 换槽完成、`scaling.modes` 落盘同步）与设置 patch（全屏处置 释放→暂停→释放，`fullscreen_action` 连续落盘且音量 0.801 / 速度 1.0 / 画质 均衡 等其他字段保留）正常，退出后无残留 mirrorstar/mpv 进程、日志无 panic/ERROR。
+
+> **代码整洁度清理（2026-12-31 第三轮）**：核对 wallpaper 模块审计表（docs/04 §8），将 7 项已失效/已消解项更正（D-1/D-3 trait 方法实际经 `Box<dyn WallpaperRenderer>` 调用、O-3 `SwapOutcome` 已移除、R-16 已委托 `create_gdi_pause_sender`、R-22 退出监听已委托 `spawn_exit_monitor`、R-27 命名管道路径仅在 `NamedPipeClient::new` 构造），其余待确认项按评估结果标注「已决策保留」并附理由（D-2/D-4、R-8/R-12/R-14/R-15/R-17/R-18/R-21/R-23/R-24/R-28、O-4~O-9）。实施低风险零行为变更清理：11 个 `wallpaper/*.rs` 补 `//!` 模块文档头（F-2）；`embed_and_register_renderer` / `reembed_and_register_renderer` 抽共享 `embed_and_trigger_after_embed`（R-4）；`gif_memory.rs` 抽 `retain_window_around_current` / `reload_frames_for_resume` 并复用 `is_outside_streaming_window`（R-19/R-20）；`subprocess_base.rs` 抽 `poll_find_window` / `window_belongs_to_pid`（R-25）。中风险项 R-13（GDI 绘制骨架合并）留待后续。验证：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace -- --skip mpv_backend_` 全部通过（core 835 / UI 207 / 壳 276 / wp-proc 132）。
 
 ### 3.3 2026-11-24 验证快照
 

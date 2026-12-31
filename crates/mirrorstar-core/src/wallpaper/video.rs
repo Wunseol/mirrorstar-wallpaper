@@ -1,3 +1,10 @@
+//! 视频壁纸渲染器（mpv 子进程 + 命名管道 IPC）。
+//!
+//! 负责 mpv 启动参数构建（`build_mpv_args`：画质档位、缩放模式、HDR 直通、
+//! 队列 / 缓存 / 线程限制）、宿主窗口创建与 WorkerW 嵌入、IPC 播放控制
+//! （loadfile / pause / resume / seek / quit）、音量同步与 WASAPI 会话、
+//! 首帧就绪探测、卡帧 / 丢帧诊断探针，以及 `terminate` 终止与资源清理。
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;

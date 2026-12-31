@@ -1,8 +1,15 @@
+//! GIF 帧内存管理（`GifRenderData` 的状态与策略）。
+//!
+//! 按 `GifMemoryStrategy`（Aggressive / Balanced / Performance / Adaptive）
+//! 在暂停时释放或保留帧像素、恢复时按需重新解码，并在活跃播放期间维护
+//! 流式帧缓存窗口（`apply_streaming_window`）与当前帧像素的按需恢复。
+
 use crate::wallpaper::{GifMemoryStrategy, ScalingMode, DEFAULT_BALANCED_KEEP_FRAMES};
 use crate::MirrorStarError;
 
 use super::gif_decode::{
-    decode_gif_streaming, decode_single_frame_with_cursor, GifFrame, STREAMING_WINDOW_HALF,
+    decode_gif_streaming, decode_single_frame_with_cursor, is_outside_streaming_window, GifFrame,
+    STREAMING_WINDOW_HALF,
 };
 
 /// GIF 渲染数据
@@ -131,7 +138,7 @@ impl GifRenderData {
         let window_end = (current + half + 1).min(total);
         let mut cleared = 0usize;
         for (i, frame) in self.frames.iter_mut().enumerate() {
-            if (i < window_start || i >= window_end) && !frame.pixels.is_empty() {
+            if is_outside_streaming_window(i, current) && !frame.pixels.is_empty() {
                 frame.pixels.clear();
                 frame.pixels.shrink_to_fit();
                 cleared += 1;
@@ -199,6 +206,63 @@ impl GifRenderData {
         }
     }
 
+    /// 仅保留当前帧附近 `keep` 帧（至少 1 帧），drain 掉其余帧并修正 `current_frame`。
+    ///
+    /// 供 Balanced 与 Adaptive（内存紧张）暂停路径复用。返回被释放的帧数；
+    /// 帧数不超过 `keep` 时不裁剪并返回 `None`（由调用方补记 `saved_frame_index`）。
+    fn retain_window_around_current(&mut self, keep: usize) -> Option<usize> {
+        // C-109: 兜底 keep >= 1，防止 keep=0 时 drain 出空帧向量导致除零 panic
+        let keep = keep.max(1);
+        if self.frames.len() <= keep {
+            return None;
+        }
+        let current = self.current_frame;
+        let half = keep / 2;
+        let start = current.saturating_sub(half);
+        let end = (start + keep).min(self.frames.len());
+        let start = end.saturating_sub(keep);
+
+        // N-010: 释放帧数返回给调用方并入 tracing 日志，避免 dead code 同时保留诊断信息。
+        let kept: Vec<GifFrame> = self.frames.drain(start..end).collect();
+        let released_count = self.frames.len();
+        self.frames = kept;
+        self.current_frame = current.saturating_sub(start);
+        self.saved_frame_index = Some(self.current_frame);
+        Some(released_count)
+    }
+
+    /// 重新流式解码全部帧并定位到 `saved_frame_index`，随后应用流式窗口。
+    ///
+    /// 供 Aggressive 与 Adaptive（无帧数据）恢复路径复用；`strategy` 仅用于日志字段。
+    fn reload_frames_for_resume(&mut self, strategy: &'static str) -> Result<(), MirrorStarError> {
+        // v18: 流式窗口解码——以 saved_index 为中心，解码中即时清空
+        // 窗口外帧像素，将峰值内存从预算上限降至窗口大小+1 帧。
+        let saved_index = self.saved_frame_index.unwrap_or(0);
+        let new_frames = decode_gif_streaming(&self.image_path, self.max_memory_mb, saved_index)?;
+        let total = new_frames.len();
+        self.frames = new_frames;
+        self.current_frame = saved_index.min(total.saturating_sub(1));
+        self.total_frames = total;
+        self.frames_loaded = true;
+        self.saved_frame_index = None;
+        // #2: 重新全量解码后旧 sync 游标失效（指向旧迭代器），重置以备下次 sync 兜底重新打开
+        self.sync_frames_iter = None;
+        self.sync_cursor = 0;
+
+        // v8-C: 重新全量解码后立即应用流式窗口，仅保留当前帧 ± 1 帧像素
+        self.apply_streaming_window();
+
+        let memory_mb = self.estimate_memory_bytes() as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            frame_count = total,
+            current_frame = self.current_frame,
+            memory_mb = format!("{:.1}", memory_mb),
+            strategy,
+            "GIF 已恢复，重新解码帧数据并应用流式窗口"
+        );
+        Ok(())
+    }
+
     /// 根据策略处理暂停时的内存管理
     pub(crate) fn handle_pause(&mut self) {
         self.paused = true;
@@ -227,22 +291,9 @@ impl GifRenderData {
                 // 平衡模式：保留当前帧附近的 N 帧
                 // C-109: 兜底 keep >= 1，防止 balanced_keep_frames=0 时 drain 出空帧
                 // 向量导致 gif.rs 的 % frames.len() 除零 panic
-                let keep = self.balanced_keep_frames.max(1);
-                if self.frames.len() > keep {
-                    let current = self.current_frame;
-                    let half = keep / 2;
-                    let start = current.saturating_sub(half);
-                    let end = (start + keep).min(self.frames.len());
-                    let start = end.saturating_sub(keep);
-
-                    // N-010: 移除无效赋值（原 `let released_count = ...; let _ = released_count;`），
-                    // 将释放帧数并入下方 tracing 日志，避免 dead code 同时保留诊断信息。
-                    let kept: Vec<GifFrame> = self.frames.drain(start..end).collect();
-                    let released_count = self.frames.len();
-                    self.frames = kept;
-                    self.current_frame = current.saturating_sub(start);
-                    self.saved_frame_index = Some(self.current_frame);
-
+                if let Some(released_count) =
+                    self.retain_window_around_current(self.balanced_keep_frames)
+                {
                     let memory_mb = self.estimate_memory_bytes() as f64 / (1024.0 * 1024.0);
                     tracing::info!(
                         kept_frames = self.frames.len(),
@@ -278,18 +329,7 @@ impl GifRenderData {
                 } else {
                     // 内存紧张，使用平衡策略
                     let keep = self.calculate_adaptive_keep_frames();
-                    if self.frames.len() > keep {
-                        let current = self.current_frame;
-                        let half = keep / 2;
-                        let start = current.saturating_sub(half);
-                        let end = (start + keep).min(self.frames.len());
-                        let start = end.saturating_sub(keep);
-
-                        let kept: Vec<GifFrame> = self.frames.drain(start..end).collect();
-                        self.frames = kept;
-                        self.current_frame = current.saturating_sub(start);
-                        self.saved_frame_index = Some(self.current_frame);
-
+                    if self.retain_window_around_current(keep).is_some() {
                         let memory_mb = self.estimate_memory_bytes() as f64 / (1024.0 * 1024.0);
                         tracing::info!(
                             kept_frames = self.frames.len(),
@@ -314,32 +354,7 @@ impl GifRenderData {
             GifMemoryStrategy::Aggressive => {
                 // 激进模式：需要重新解码
                 if !self.frames_loaded {
-                    // v18: 流式窗口解码——以 saved_index 为中心，解码中即时清空
-                    // 窗口外帧像素，将峰值内存从预算上限降至窗口大小+1 帧。
-                    let saved_index = self.saved_frame_index.unwrap_or(0);
-                    let new_frames =
-                        decode_gif_streaming(&self.image_path, self.max_memory_mb, saved_index)?;
-                    let total = new_frames.len();
-                    self.frames = new_frames;
-                    self.current_frame = saved_index.min(total.saturating_sub(1));
-                    self.total_frames = total;
-                    self.frames_loaded = true;
-                    self.saved_frame_index = None;
-                    // #2: 重新全量解码后旧 sync 游标失效（指向旧迭代器），重置以备下次 sync 兜底重新打开
-                    self.sync_frames_iter = None;
-                    self.sync_cursor = 0;
-
-                    // v8-C: 重新全量解码后立即应用流式窗口，仅保留当前帧 ± 1 帧像素
-                    self.apply_streaming_window();
-
-                    let memory_mb = self.estimate_memory_bytes() as f64 / (1024.0 * 1024.0);
-                    tracing::info!(
-                        frame_count = total,
-                        current_frame = self.current_frame,
-                        memory_mb = format!("{:.1}", memory_mb),
-                        strategy = "aggressive",
-                        "GIF 已恢复，重新解码帧数据并应用流式窗口"
-                    );
+                    self.reload_frames_for_resume("aggressive")?;
                 }
             }
             GifMemoryStrategy::Balanced | GifMemoryStrategy::Performance => {
@@ -358,32 +373,7 @@ impl GifRenderData {
             GifMemoryStrategy::Adaptive => {
                 // 自适应模式：根据是否有帧数据决定是否需要重新解码
                 if !self.frames_loaded || self.frames.is_empty() {
-                    // v18: 流式窗口解码——以 saved_index 为中心，解码中即时清空
-                    // 窗口外帧像素，将峰值内存从预算上限降至窗口大小+1 帧。
-                    let saved_index = self.saved_frame_index.unwrap_or(0);
-                    let new_frames =
-                        decode_gif_streaming(&self.image_path, self.max_memory_mb, saved_index)?;
-                    let total = new_frames.len();
-                    self.frames = new_frames;
-                    self.current_frame = saved_index.min(total.saturating_sub(1));
-                    self.total_frames = total;
-                    self.frames_loaded = true;
-                    self.saved_frame_index = None;
-                    // #2: 重新全量解码后旧 sync 游标失效（指向旧迭代器），重置以备下次 sync 兜底重新打开
-                    self.sync_frames_iter = None;
-                    self.sync_cursor = 0;
-
-                    // v8-C: 重新全量解码后立即应用流式窗口
-                    self.apply_streaming_window();
-
-                    let memory_mb = self.estimate_memory_bytes() as f64 / (1024.0 * 1024.0);
-                    tracing::info!(
-                        frame_count = total,
-                        current_frame = self.current_frame,
-                        memory_mb = format!("{:.1}", memory_mb),
-                        strategy = "adaptive",
-                        "GIF 已恢复，重新解码帧数据并应用流式窗口"
-                    );
+                    self.reload_frames_for_resume("adaptive")?;
                 } else if let Some(saved_index) = self.saved_frame_index {
                     self.current_frame = saved_index.min(self.frames.len().saturating_sub(1));
                     self.saved_frame_index = None;

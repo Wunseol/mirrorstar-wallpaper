@@ -1,3 +1,15 @@
+//! 壁纸引擎快速路径：暂停/恢复/音量/静音/速度的轻量控制。
+//!
+//! 与需要重建渲染器的慢路径（共享切换编排 `wallpaper_switch`）相对，本模块全部通过
+//! `PauseSender` 向渲染器 pause 线程发送命令，不重建窗口、不重启子进程。
+//!
+//! 核心职责：
+//! - 单屏与广播的快速控制（`*_fast` / `broadcast_*_fast`）
+//! - 全局暂停原因位图协调（`pause_all_fast` / `resume_all_fast`，含 W06 TOCTOU 与
+//!   W-004 部分失败不回滚 bit 的语义）
+//! - 单屏手动暂停集合（SD-31）、暂停期 HDR 直通待重建（SD-14）、暂停期窗口失效重建（SD-27）
+//! - 广播失败聚合 helper `collect_per_display` 与锁中毒 helper `lock_pause_reasons`
+
 use crate::wallpaper::{PauseCommand, PauseReason, WallpaperState};
 use crate::MirrorStarError;
 

@@ -484,10 +484,10 @@ wallpaper 模块是项目最大且最复杂的模块，整体架构清晰：`Wal
 
 | # | 位置 | 问题 | 证据 | 级别 | 处置 |
 |---|---|---|---|---|---|
-| D-1 | mod.rs:693（trait `WallpaperRenderer::set_position`） | 必实现方法全仓无任何 trait 对象调用点，4 个实现体不可达 | `.set_position(` 仅命中 `WpProcClient` 内部调用与 impl/mock 定义 | Medium | ⏳ 待确认（公开 trait 契约） |
-| D-2 | mod.rs:691（trait `resume`） | 无生产调用点（生产 pause/resume 走 fast_path 的 `PauseCommand`） | 仅 gif.rs 单测直接调用 | Medium | ⏳ 待确认 |
-| D-3 | mod.rs:705（trait `process_pid`） | 无 trait 对象调用点；实际 PID 读取均走 `SubprocessRendererBase::process_pid` 固有方法 | web.rs:274/303、video.rs:724/935/1069 | Medium | ⏳ 待确认 |
-| D-4 | mod.rs:472（`PauseSender::state_version`） | 方法仅测试引用；字段由 `set_state` 写入但无生产读取者 | 仅 mod.rs 测试；登记契约 v41-W-005（前端集成为 v6.0 优化机会） | Low | ⏳ 待确认（公开 API） |
+| D-1 | mod.rs:693（trait `WallpaperRenderer::set_position`） | 必实现方法全仓无任何 trait 对象调用点，4 个实现体不可达 | `.set_position(` 仅命中 `WpProcClient` 内部调用与 impl/mock 定义 | Medium | ✅ 已消解（复核：`manager.rs` 经 `Box<dyn WallpaperRenderer>` 调用 `renderer.set_position(...)`，非死代码） |
+| D-2 | mod.rs:691（trait `resume`） | 无生产调用点（生产 pause/resume 走 fast_path 的 `PauseCommand`） | 仅 gif.rs 单测直接调用 | Medium | ✅ 已决策保留（公开 trait 契约，4 个渲染器实现；生产线 pause/resume 走 fast_path 的 `PauseCommand`） |
+| D-3 | mod.rs:705（trait `process_pid`） | 无 trait 对象调用点；实际 PID 读取均走 `SubprocessRendererBase::process_pid` 固有方法 | web.rs:274/303、video.rs:724/935/1069 | Medium | ✅ 已消解（复核：`manager.rs` 对 `pure_mode_temp` 的 `Box<dyn WallpaperRenderer>` 调用 `renderer.process_pid()`，非死代码） |
+| D-4 | mod.rs:472（`PauseSender::state_version`） | 方法仅测试引用；字段由 `set_state` 写入但无生产读取者 | 仅 mod.rs 测试；登记契约 v41-W-005（前端集成为 v6.0 优化机会） | Low | ✅ 已决策保留（v41-W-005 公开 API，供前端按版本号去重的预留契约，仅测试覆盖） |
 | D-5 | manager.rs:31（`RendererConfig.arrangement`） | 字段生产零读取（嵌入用引擎字段 `self.arrangement`） | 读取仅 tests 2830/2844 | Low | ✅ 已清理（移除字段） |
 | D-6 | manager.rs:1316-1321（`prepare_atomic_swap` 的 `_source`/`_wallpaper_type`） | 下划线前缀死参数，函数体未使用 | scheduler.rs:1159 调用点 | Low | ✅ 已清理（签名收敛为 `(display_id)`） |
 | D-7 | gdi_base.rs:120（`GdiRendererBase::scaling_mode()`） | 生产零调用，仅本文件单测 | image/gif 直接读 `base.scaling_mode` 字段 | Low | ✅ 已清理（删除 getter，测试直读字段） |
@@ -504,31 +504,31 @@ wallpaper 模块是项目最大且最复杂的模块，整体架构清晰：`Wal
 | R-1 | manager.rs:785 & 800 | 同一表达式 `old_mode_was_native && mode == WallpaperMode::WorkerW` 在函数内计算两次 | 逐字相同 | Low | ✅ 已清理（提出一次复用） |
 | R-2 | subprocess_base.rs:96/116-117/157 | 注释称「256MB」，实际常量 `SUBPROCESS_MEMORY_LIMIT_BYTES = 2048MB`（:139） | 注释与代码不符 | Low | ✅ 已清理（注释同步 2048MB） |
 | R-3 | 04-wallpaper模块.md:30-44 / :48 | 「文件清单」与「测试覆盖」行数严重陈旧（普遍为实测 50%~60%） | 见 8.4 | Medium | ✅ 已清理（按实测更新） |
-| R-4 | manager.rs:1008 vs 1075 | `embed_and_register_renderer` 与 `reembed_and_register_renderer` 的嵌入→失败回滚→after_embed 逻辑近乎逐行重复 | 1015-1052 ≡ 1087-1122 | Medium | ⏳ 待确认 |
+| R-4 | manager.rs:1008 vs 1075 | `embed_and_register_renderer` 与 `reembed_and_register_renderer` 的嵌入→失败回滚→after_embed 逻辑近乎逐行重复 | 1015-1052 ≡ 1087-1122 | Medium | ✅ 已清理（抽取 `embed_and_trigger_after_embed` 共享嵌入 + after_embed + 失败回滚 terminate） |
 | R-5 | manager.rs:509 & 512 | `source_clone = source.clone()` 后紧跟 `original_source = source_clone.clone()` 多余克隆 | W-008 代码段 | Low | ✅ 已消解（W-008 同步重启随阶段 1 删除） |
 | R-6 | manager.rs:646-651 | `set_speed` 声明 `async` 但函数体无 `.await`（伪异步） | commands/wallpaper.rs:1305 | Low | ✅ 已清理（`set_speed` / `set_speed_for_all` 同步化） |
 | R-7 | manager.rs:2215/2236/2262 | `construct_renderer` 三分支重复「`if clear_native { clear_native_wallpaper() }` + warn」样板 | — | Low | ✅ 已清理（`clear_native_if_needed` helper） |
-| R-8 | fast_path.rs:39-50 / 63-74 | `pause_wallpaper_fast`/`resume_wallpaper_fast` 逐行同构（仅命令与文案不同）；`*_fast` 单屏函数重复同一 warn 文案 | — | Low | ⏳ 待确认（语义独立，保留） |
+| R-8 | fast_path.rs:39-50 / 63-74 | `pause_wallpaper_fast`/`resume_wallpaper_fast` 逐行同构（仅命令与文案不同）；`*_fast` 单屏函数重复同一 warn 文案 | — | Low | ✅ 已决策保留（两函数语义已分化：resume 含 SD-31 手动暂停解除与 SD-14 待重建判断，仅 warn 文案同构） |
 | R-9 | fast_path.rs:266-269/329-332/385-388/417-420 | `pause_reasons.lock().map_err(...)` 防中毒样板 ×4 重复 | — | Low | ✅ 已清理（`lock_pause_reasons` helper） |
 | R-10 | fast_path.rs:166-229 | `broadcast_set_volume_fast`/`broadcast_toggle_mute_fast` 各自手写同一遍历聚合骨架 | — | Low | ✅ 已清理（`collect_per_display` 聚合 helper） |
 | R-11 | mode_dispatch.rs:117-174 | 同步 `set_wallpaper` 与 `src-tauri/commands/wallpaper.rs` 三阶段异步路径并行重复 | 文件头自述「两条路径独立维护，互不调用」 | Medium | ✅ 已清理（Native 窄入口 + 共享 `wallpaper_switch` 编排） |
-| R-12 | fast_path.rs:265-293 ↔ manager.rs:1456-1466 | `pause_all_fast` 与 `apply_pause_reasons_to` 的 sender 遍历/补发逻辑概念重叠 | — | Low | ⏳ 待确认（DR-20 契约） |
-| R-13 | gdi_base.rs:335 / 511 | `paint_with_double_buffer` 与 `paint_image_with_double_buffer` 骨架逐行重复（仅上屏方式不同） | 344-376≡520-550、407-438≡572-602 | Medium | ⏳ 待确认 |
-| R-14 | image.rs:47-58 ↔ gif.rs:72-84 | `WallpaperCommand` 与 `GifCommand` 仅差一个 `SetSpeed` 变体 | — | Medium | ⏳ 待确认（W-TD-010/017） |
-| R-15 | image.rs:119-125 ↔ gif.rs:183-189 | `pre_shared_state`/`pre_state_changed`/`display_id_lock` 同名字段逐字段重复 | — | Medium | ⏳ 待确认（W-TD-008/009，W-003） |
-| R-16 | image.rs:323-375 ↔ gif.rs:433-485 | `create_pause_sender` 近乎逐行重复 | — | Medium | ⏳ 待确认 |
-| R-17 | image.rs:240-250 ↔ gif.rs:344-354 | `Drop` 实现完全相同 | — | Low | ⏳ 待确认 |
-| R-18 | image.rs:252-385 ↔ gif.rs:356-402 | `WallpaperRenderer` trait 实现重复 | — | Medium | ⏳ 待确认 |
-| R-19 | gif.rs:1311-1318 / gif_decode.rs:80-202 / gif_memory.rs:123-152 | 「窗口外帧像素清理」三处实现同一语义 | — | Medium | ⏳ 待确认 |
-| R-20 | gif_memory.rs:226-257↔278-304；314-343↔358-386 | `handle_pause`/`handle_resume` 分支间 drain 保留区间与重解码块逐行重复 | — | Medium | ⏳ 待确认 |
-| R-21 | video.rs:892-928 ↔ web.rs:253-296 | 两渲染器 `terminate()` 近乎逐行重复（可下沉基类） | — | Medium | ⏳ 待确认（W-001/W-002 关联） |
-| R-22 | video.rs:1221-1247 ↔ web.rs:446-473 | 子进程退出监听闭包体重复 | — | Medium | ⏳ 待确认（W-001/W-002 关联） |
-| R-23 | video.rs 39 处 / web.rs 18 处 | `unwrap_or_else(\|e\| e.into_inner())` 中毒锁恢复模式散落 | — | Low | ⏳ 待确认（机械替换） |
-| R-24 | video.rs:47-57↔610-619；488-520↔531-555 | mpv 布尔解析 / 属性查询循环骨架重叠（缺省语义不同） | — | Low | ⏳ 待确认 |
-| R-25 | subprocess_base.rs:346-433 | `find_window_by_title`/`find_window_by_class` 共享同一轮询骨架 | — | Low | ⏳ 待确认 |
+| R-12 | fast_path.rs:265-293 ↔ manager.rs:1456-1466 | `pause_all_fast` 与 `apply_pause_reasons_to` 的 sender 遍历/补发逻辑概念重叠 | — | Low | ✅ 已决策保留（DR-20 契约：`pause_all_fast` 维护全局暂停位图并广播，`apply_pause_reasons_to` 按位图给单屏补发，职责不同） |
+| R-13 | gdi_base.rs:335 / 511 | `paint_with_double_buffer` 与 `paint_image_with_double_buffer` 骨架逐行重复（仅上屏方式不同） | 344-376≡520-550、407-438≡572-602 | Medium | ⏳ 待后续（中风险绘制骨架合并，需 dev 冒烟，本轮暂缓） |
+| R-14 | image.rs:47-58 ↔ gif.rs:72-84 | `WallpaperCommand` 与 `GifCommand` 仅差一个 `SetSpeed` 变体 | — | Medium | ✅ 已决策保留（W-TD-010/017：统一枚举需改造两个壁纸线程的 match 分发，收益低于回归风险） |
+| R-15 | image.rs:119-125 ↔ gif.rs:183-189 | `pre_shared_state`/`pre_state_changed`/`display_id_lock` 同名字段逐字段重复 | — | Medium | ✅ 已决策保留（W-TD-008/009：抽取共享结构体需调整 GdiRendererBase 架构，成本高于重复） |
+| R-16 | image.rs:323-375 ↔ gif.rs:433-485 | `create_pause_sender` 近乎逐行重复 | — | Medium | ✅ 已消解（两处均已委托共享 `create_gdi_pause_sender`，仅剩参数传入的薄包装） |
+| R-17 | image.rs:240-250 ↔ gif.rs:344-354 | `Drop` 实现完全相同 | — | Low | ✅ 已决策保留（两处 Drop 仅日志名称不同，共 10 行，统一抽象收益极低） |
+| R-18 | image.rs:252-385 ↔ gif.rs:356-402 | `WallpaperRenderer` trait 实现重复 | — | Medium | ✅ 已决策保留（与 R-14/R-15 同源：trait 实现是两类型命令分发的必要样板，收敛需先合并命令枚举） |
+| R-19 | gif.rs:1311-1318 / gif_decode.rs:80-202 / gif_memory.rs:123-152 | 「窗口外帧像素清理」三处实现同一语义 | — | Medium | ✅ 已清理（`is_outside_streaming_window` 提升 `pub(crate)` 并供 `gif_memory::apply_streaming_window` 复用；解码期即时清像素与后处理清像素各自保留） |
+| R-20 | gif_memory.rs:226-257↔278-304；314-343↔358-386 | `handle_pause`/`handle_resume` 分支间 drain 保留区间与重解码块逐行重复 | — | Medium | ✅ 已清理（抽取 `retain_window_around_current` / `reload_frames_for_resume` 私有 helper，行为逐字保留） |
+| R-21 | video.rs:892-928 ↔ web.rs:253-296 | 两渲染器 `terminate()` 近乎逐行重复（可下沉基类） | — | Medium | ✅ 已决策保留（video 多诊断线程/宿主窗口/exit_trace，web 多 WebView2 UserDataFolder 回收，IPC 客户端类型不同；共性已由 `stop_process_for_terminate` 承担） |
+| R-22 | video.rs:1221-1247 ↔ web.rs:446-473 | 子进程退出监听闭包体重复 | — | Medium | ✅ 已消解（video/web 均已委托 `SubprocessRendererBase::spawn_exit_monitor`，仅保留各自日志文案） |
+| R-23 | video.rs 39 处 / web.rs 18 处 | `unwrap_or_else(\|e\| e.into_inner())` 中毒锁恢复模式散落 | — | Low | ✅ 已决策保留（`unwrap_or_else(\|e\| e.into_inner())` 是全仓统一中毒锁恢复约定（约 300 处），局部 helper 会形成两套风格且 diff 大、收益有限） |
+| R-24 | video.rs:47-57↔610-619；488-520↔531-555 | mpv 布尔解析 / 属性查询循环骨架重叠（缺省语义不同） | — | Low | ✅ 已决策保留（共享 `parse_mpv_bool` 已收拢布尔解析；`is_mpv_idle_active` 与属性查询循环缺省语义不同） |
+| R-25 | subprocess_base.rs:346-433 | `find_window_by_title`/`find_window_by_class` 共享同一轮询骨架 | — | Low | ✅ 已清理（抽取 `poll_find_window` 轮询骨架与 `window_belongs_to_pid` PID 校验） |
 | R-26 | subprocess_base.rs:89 ↔ src-tauri/platform/fullscreen.rs:555 | `"MirrorStarWallpaper"` 窗口属性字面量跨 crate 重复定义 | — | Medium | ✅ 已清理（core 共享 `WALLPAPER_WINDOW_PROP` 常量） |
-| R-27 | video.rs:319 / 670 ↔ ipc/client.rs:53 | 命名管道完整路径 `\\.\pipe\{}` 拼接重复 | — | Low | ⏳ 待确认 |
-| R-28 | video.rs:318 ↔ mirrorstar-ui/src/preview/video.rs:533 | `build_mpv_args` 跨 crate 部分重复（用途已分叉） | — | Low | ⏳ 待确认 |
+| R-27 | video.rs:319 / 670 ↔ ipc/client.rs:53 | 命名管道完整路径 `\\.\pipe\{}` 拼接重复 | — | Low | ✅ 已消解（复核：video.rs 只传 pipe_name，完整路径仅 `NamedPipeClient::new` 构造一次；其余为跨 crate 独立实现与测试夹具） |
+| R-28 | video.rs:318 ↔ mirrorstar-ui/src/preview/video.rs:533 | `build_mpv_args` 跨 crate 部分重复（用途已分叉） | — | Low | ✅ 已决策保留（预览播放器与壁纸宿主用途已分叉，共享参数构造需引入跨 crate 开关参数，可读性更差） |
 
 ### 8.3 过度抽象
 
@@ -536,13 +536,13 @@ wallpaper 模块是项目最大且最复杂的模块，整体架构清晰：`Wal
 |---|---|---|---|---|---|
 | O-1 | manager.rs:797（`SetWallpaperPending.clear_native`） | **W-012** 恒为 false（786 先关闭→797 `is_native_mode` 必 false），恒值字段增加认知负担 | 消费点 mode_dispatch.rs:161 | Low | ✅ 已清理（移除 `clear_native` 与未使用 `mode` 字段） |
 | O-2 | manager.rs:2300-2307（`create_and_play_renderer`） | `construct_renderer(.., true)` 的单行包装 | 唯一外部调用 commands/wallpaper.rs:1076 | Low | ✅ 已清理（随阶段 1 删除） |
-| O-3 | manager.rs:146-150（`SwapOutcome`） | 单变体枚举（仅 `Committed`），信息量等价 `()` | src-tauri/scheduler 使用 | Low | ⏳ 待确认（跨模块契约） |
-| O-4 | manager.rs:4144 / 4303 | `include_str!` 源码文本契约测试（脆弱文本断言） | — | Low | ⏳ 待确认 |
-| O-5 | gdi_base.rs:713-721 | `spawn_pause_forwarder` 11 参数；`make_pause`/`make_resume` 恒为无捕获闭包 | image.rs:362-363、gif.rs:472-473 | Low | ⏳ 待确认 |
-| O-6 | image.rs:521-532 | `wallpaper_thread` 9 参数可聚合为单一结构体 | — | Low | ⏳ 待确认 |
-| O-7 | gif.rs:513-527 | `gif_wallpaper_thread` 13 参数可聚合 | — | Low | ⏳ 待确认 |
-| O-8 | mod.rs:320-330（`GifMemoryStrategy`） | `Adaptive` 语义与 Performance/Balanced 分支重叠，可简化为 3 策略 | 为 pub serde 枚举 | Low | ⏳ 待确认 |
-| O-9 | gif_decode.rs:59-77 | `decode_gif_with_cancel_streaming`/`decode_gif_streaming` 为 `decode_gif_inner` 薄封装（均有用） | — | Low | ⏳ 待确认（保留） |
+| O-3 | manager.rs:146-150（`SwapOutcome`） | 单变体枚举（仅 `Committed`），信息量等价 `()` | src-tauri/scheduler 使用 | Low | ✅ 已消解（复核：全仓已无 `SwapOutcome` 引用，符号已随重构移除） |
+| O-4 | manager.rs:4144 / 4303 | `include_str!` 源码文本契约测试（脆弱文本断言） | — | Low | ✅ 已决策保留（Win32 线程/消息循环类行为难以直接单测，`include_str!` 契约测试已用压缩空白 + 运行期拼接加固） |
+| O-5 | gdi_base.rs:713-721 | `spawn_pause_forwarder` 11 参数；`make_pause`/`make_resume` 恒为无捕获闭包 | image.rs:362-363、gif.rs:472-473 | Low | ✅ 已决策保留（闭包参数用于适配 Image/Gif 两种命令枚举，收敛需先合并命令枚举（见 R-14）） |
+| O-6 | image.rs:521-532 | `wallpaper_thread` 9 参数可聚合为单一结构体 | — | Low | ✅ 已决策保留（9 参数为窗口线程启动一次性传参，聚合需改写线程签名与调用点，收益有限） |
+| O-7 | gif.rs:513-527 | `gif_wallpaper_thread` 13 参数可聚合 | — | Low | ✅ 已决策保留（同 O-6：13 参数为一次性线程启动传参，聚合改动面大、无功能收益） |
+| O-8 | mod.rs:320-330（`GifMemoryStrategy`） | `Adaptive` 语义与 Performance/Balanced 分支重叠，可简化为 3 策略 | 为 pub serde 枚举 | Low | ✅ 已决策保留（Adaptive 按系统可用内存动态决定保留帧数，与 Performance/Balanced 行为不同；且为 pub serde 枚举，删除破坏配置兼容） |
+| O-9 | gif_decode.rs:59-77 | `decode_gif_with_cancel_streaming`/`decode_gif_streaming` 为 `decode_gif_inner` 薄封装（均有用） | — | Low | ✅ 已决策保留（薄封装均被调用，保留可读别名） |
 
 **必要抽象（复核确认，不建议改动）**：`create_pause_channel` vs `create_pause_sender_with_state`（职责不同，各有生产调用方）、`RendererState`（字段互不可派生）、`SubprocessRendererBase`（抽象适度，问题在**利用不足**而非过度）、`validate_renderer_speed`（两渲染器共用的模块级函数）、`GdiCache`（唯一缓存槽，被 gdi_base/image 有效复用）、`gif_memory.rs` 独立文件（约 402 行内聚逻辑，拆分合理）、`#![allow(clippy::too_many_arguments)]` 三处（均已列入 O-5/O-6/O-7 归类）。
 
@@ -551,7 +551,7 @@ wallpaper 模块是项目最大且最复杂的模块，整体架构清晰：`Wal
 | # | 位置 | 问题 | 级别 | 处置 |
 |---|---|---|---|---|
 | F-1 | 04-wallpaper模块.md:30-44 | 「文件清单」表 13 项行数全部失真（manager.rs 1885→4183、video.rs 891→2080、gif_decode.rs 503→1511、gif.rs 1112→2032 …） | Medium | ✅ 已清理（按实测更新） |
-| F-2 | wallpaper/ 下 11 个文件缺 `//!` 文件头 | 仅 mod.rs、mode_dispatch.rs 有文件级 `//!`；其余仅 item 级 `///`，模块层次职责无代码内说明 | Low | ⏳ 待确认（注释补充） |
+| F-2 | wallpaper/ 下 11 个文件缺 `//!` 文件头 | 仅 mod.rs、mode_dispatch.rs 有文件级 `//!`；其余仅 item 级 `///`，模块层次职责无代码内说明 | Low | ✅ 已清理（11 个文件已补 `//!` 模块文档头） |
 | F-3 | 04-wallpaper模块.md:33 | 文档对 manager.rs 描述不全（漏述 pure_mode / 原子交换 / liveness 自愈大块） | Low | ✅ 已清理（并入 F-1） |
 
 ### 8.5 已实施的安全清理（零行为变更）
@@ -560,16 +560,27 @@ wallpaper 模块是项目最大且最复杂的模块，整体架构清晰：`Wal
 2. **R-2** subprocess_base.rs 陈旧「256MB」注释同步为 2048MB（3 处）
 3. **D-9** mode_dispatch.rs 移除 Native 分支不可达 `else`
 4. **R-3 / F-1 / F-3** 04-wallpaper模块.md 文件清单行数与描述按实测更新
+5. **R-4** manager.rs 抽取 `embed_and_trigger_after_embed`（embed / reembed 共享嵌入 + after_embed + 失败回滚终止）
+6. **R-19** `is_outside_streaming_window` 提升 `pub(crate)`，`gif_memory::apply_streaming_window` 复用
+7. **R-20** gif_memory.rs 抽取 `retain_window_around_current` / `reload_frames_for_resume`
+8. **R-25** subprocess_base.rs 抽取 `poll_find_window` / `window_belongs_to_pid`
+9. **F-2** wallpaper/ 下 11 个文件补齐 `//!` 模块文档头
 
-### 8.6 待确认项（涉及公开 API / 跨模块契约 / W-xxx 与 v41-D-xxx 契约 / 测试策略，本轮不实施）
+### 8.6 已决策保留项（涉及公开 API / 跨模块契约 / 架构级重复，评估后不实施）
 
-D-1 ~ D-8、R-4 ~ R-28、O-1 ~ O-9、F-2。
+D-2、D-4、R-8、R-12、R-14、R-15、R-17、R-18、R-21、R-23、R-24、R-28、O-4、O-5、O-6、O-7、O-8、O-9。
 
-> - **D-1/D-2/D-3**：`WallpaperRenderer` trait 三个方法无生产 trait 对象调用点，属公开 trait 契约，删除将改变 trait 面。
-> - **R-4/R-13/R-16/R-17/R-18/R-19/R-20/R-21/R-22**：均为跨渲染器骨架重复，收敛需重构生命周期/失败回滚路径，应逐项登记后单独实施。
-> - **R-11**：同步 `set_wallpaper` 与异步三阶段路径的重复为 N-004/v41-W-006 已登记权衡，合并需大重构。
-> - **R-26/R-27/R-28**：跨 crate 契约/部分重复，语义已分叉，合并需谨慎。
-> - **O-1（W-012）**：恒值字段为已登记历史 finding，改公开结构体需同步调用方。
+> - **D-2/D-4**：`WallpaperRenderer::resume` 与 `PauseSender::state_version`（v41-W-005）为公开 trait / 公开 API 契约，删除或改动会改变对外接口面。
+> - **R-8/R-12/R-24**：语义已分化（SD-31 手动暂停解除 + SD-14 待重建、DR-20 全局位图与单屏补发分工、`is_mpv_idle_active` 缺省值保守语义），仅表面同构。
+> - **R-14/R-15/R-17/R-18**：image/gif 跨渲染器架构级重复，历史 W-TD-008/009/010/017 已决策保留；收敛需重构 GDI 壁纸线程与命令分发。
+> - **R-21/R-28**：video/web `terminate` 差异已大于共性（诊断线程/宿主窗口/UserDataFolder 回收）；跨 crate `build_mpv_args` 用途已分叉。
+> - **R-23/O-4/O-5/O-6/O-7**：全仓统一的中毒锁恢复约定、`include_str!` 契约测试策略、线程启动参数聚合，改动面大而收益有限。
+> - **O-8**：`GifMemoryStrategy::Adaptive` 有独立行为（按可用内存动态取帧数）且为 pub serde 枚举，保留。
+> - **O-9**：薄封装均被调用，保留可读别名。
+
+### 8.6.1 待后续项
+
+- **R-13**（中风险）：`paint_with_double_buffer` / `paint_image_with_double_buffer` 绘制骨架合并；涉及 GDI 绘制，需 dev 冒烟，本轮暂缓。
 
 ### 8.7 已消解 / 失效的历史 finding
 
@@ -578,3 +589,8 @@ D-1 ~ D-8、R-4 ~ R-28、O-1 ~ O-9、F-2。
 - **W-002**（Video 子进程退出监听缺失）：已由 `spawn_proc_exit_monitor` + `OwnedProcHandle` 修复。
 - **W-013**（窗口查找轮询魔法数字）：已提取为 `WINDOW_FIND_RETRIES`/`WINDOW_FIND_INTERVAL_MS`（subprocess_base.rs:20-22），finding **已消解**。
 - **已核实非重复**：扩展名清单（wallpaper 未引入第 4 处，`determine_wallpaper_mode` 委托 `native_wallpaper::is_native_supported`）；`ScalingMode` 语义（唯一定义于 wallpaper，desktop 侧为注册表映射）；子进程连接常量（仅 subprocess_base 集中定义）；窗口查找（`find_window_by_*` 定位自家渲染器窗口 vs `worker_w` 定位 shell 桌面窗口，用途不同）。
+- **D-1/D-3**（复核失效）：`WallpaperRenderer::set_position` / `process_pid` 实际经 `Box<dyn WallpaperRenderer>` 调用（`manager.rs` 排列切换同步窗口几何 / `pure_mode_temp` 临时渲染器清理），非死代码。
+- **O-3**（复核失效）：全仓已无 `SwapOutcome` 引用，符号已随重构移除。
+- **R-16**（已消解）：image/gif 的 `create_pause_sender` 已均委托共享 `create_gdi_pause_sender`，仅剩参数薄包装。
+- **R-22**（已消解）：video/web 退出监听均已委托 `SubprocessRendererBase::spawn_exit_monitor`，仅保留各自日志文案。
+- **R-27**（已消解）：video.rs 只传 pipe_name，完整路径仅 `NamedPipeClient::new` 构造一次；其余为跨 crate 独立实现与测试夹具。
