@@ -71,6 +71,17 @@ impl BitmapInfoBitfields {
 /// 因此 `send_command` / `terminate` 设计为泛型方法，由各子渲染器传入自身的
 /// 命令通道与终止命令。Win32 窗口类注册、窗口创建、双缓冲绘制等逻辑提取为
 /// 本模块的自由函数，供两个渲染器的专用线程与窗口过程复用。
+/// 渲染器当前状态是否应转发 `SetScalingMode` 命令（SD-24）。
+///
+/// `Paused` 也必须转发：壁纸线程内的 `scaling_mode` 只在收到 `SetScalingMode`
+/// 命令时同步（恢复播放 / 暂停态重绘均使用线程内值）。此前仅 `Playing` 才发送，
+/// 导致暂停期间改缩放（例如全屏 `terminate_all_fast` 对图片/GIF 走 `pause()` 后
+/// `base.state == Paused`）恢复后仍按旧模式绘制，且 `same_target` 以新 map 判定
+/// 为同目标而不再重建。`Initializing` / `Terminated` 无存活线程，不发送。
+pub(crate) fn should_forward_scaling_mode(state: WallpaperState) -> bool {
+    matches!(state, WallpaperState::Playing | WallpaperState::Paused)
+}
+
 pub struct GdiRendererBase {
     /// 壁纸窗口句柄（线程创建后设置）
     pub(crate) hwnd: Option<HWND>,
@@ -114,11 +125,6 @@ impl GdiRendererBase {
     /// 设置壁纸状态
     pub fn set_state(&mut self, state: WallpaperState) {
         self.state = state;
-    }
-
-    /// 获取缩放模式
-    pub fn scaling_mode(&self) -> ScalingMode {
-        self.scaling_mode
     }
 
     /// 设置缩放模式
@@ -816,12 +822,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn should_forward_scaling_mode_covers_playing_and_paused_only() {
+        // SD-24：Playing 与 Paused 都必须转发 SetScalingMode；无存活线程的状态不发送。
+        assert!(should_forward_scaling_mode(WallpaperState::Playing));
+        assert!(should_forward_scaling_mode(WallpaperState::Paused));
+        assert!(!should_forward_scaling_mode(WallpaperState::Initializing));
+        assert!(!should_forward_scaling_mode(WallpaperState::Terminated));
+    }
+
+    #[test]
     fn base_new_initializes_fields() {
         let base = GdiRendererBase::new(ScalingMode::Fit);
         assert_eq!(base.state(), WallpaperState::Initializing);
         assert!(base.hwnd().is_none());
         assert!(base.thread_handle.is_none());
-        assert_eq!(base.scaling_mode(), ScalingMode::Fit);
+        assert_eq!(base.scaling_mode, ScalingMode::Fit);
         assert!(base.pause_sender.is_none());
     }
 
@@ -832,7 +847,7 @@ mod tests {
         assert_eq!(base.state(), WallpaperState::Playing);
 
         base.set_scaling_mode(ScalingMode::Stretch);
-        assert_eq!(base.scaling_mode(), ScalingMode::Stretch);
+        assert_eq!(base.scaling_mode, ScalingMode::Stretch);
 
         base.set_state(WallpaperState::Terminated);
         assert_eq!(base.state(), WallpaperState::Terminated);

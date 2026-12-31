@@ -59,13 +59,10 @@ pub(crate) const MPV_CONNECT_INTERVAL_MS: u64 = 50;
 /// （160 次 × 50ms = 8s 兜底），保持总超时不变，降低管道就绪检测延迟
 /// （原 40 次 × 200ms = 8s）。
 ///
-/// 原值 100 次 * 200ms = 20s 兜底，覆盖 WebView2 冷启动 5-15s。但 `set_wallpaper`
-/// 在 engine 锁内调用 `construct_renderer`，持锁期间阻塞其他命令（pause/resume/
-/// set_volume），20s 等待不可接受。8s 在多数环境下足够 WebView2 冷启动
-/// （典型 5-15s 的下限），仅在慢速环境（运行时首次下载）下失败，调用方会返回
-/// 错误让用户重试，比 20s 阻塞所有命令更可接受。
-///
-/// 详见 `set_wallpaper` 文档注释 "已知限制 (v41-W-006)" 段落。
+/// 原值 100 次 * 200ms = 20s 兜底，覆盖 WebView2 冷启动 5-15s。旧同步路径曾在
+/// engine 锁内调用 `construct_renderer`，20s 等待会阻塞 pause/resume 等快速命令
+/// （v41-W-006）；现共享切换编排已在锁外构建渲染器，仍保留 8s 上限，避免慢速环境
+/// （运行时首次下载）下无限等待，调用方返回错误让用户重试更可接受。
 pub(crate) const WP_PROC_CONNECT_RETRIES: u32 = 160;
 /// wp-proc IPC 连接重试间隔（毫秒）
 ///
@@ -95,7 +92,8 @@ pub(crate) const AUDIO_VOLUME_RETRY_INTERVAL_MS: u64 = 200;
 /// `set_hwnd` 通过 `SetPropW` 在本应用 mpv/wp-proc 渲染器窗口上打此标记，
 /// src-tauri 全屏检测用 `GetPropW` 查询该属性识别自家壁纸窗口。
 /// 属性与窗口同生共死——窗口销毁时属性自动消失，无 PID 复用竞态、O(1) 查询。
-const WALLPAPER_WINDOW_PROP: windows::core::PCWSTR = windows::core::w!("MirrorStarWallpaper");
+/// 子进程渲染器窗口识别的窗口属性名（跨 crate 共享：src-tauri 全屏检测复用同一常量）。
+pub const WALLPAPER_WINDOW_PROP: windows::core::PCWSTR = windows::core::w!("MirrorStarWallpaper");
 
 /// 子进程渲染器公共基类，封装 `VideoRenderer` 和 `WebRenderer` 的共同模式：
 /// - `ProcessManager` 管理子进程生命周期
@@ -309,11 +307,6 @@ impl SubprocessRendererBase {
             .ok()?;
         }
         Some(dup)
-    }
-
-    /// 获取缩放模式
-    pub fn scaling_mode(&self) -> ScalingMode {
-        self.scaling_mode
     }
 
     /// 设置缩放模式
@@ -556,7 +549,7 @@ mod tests {
 
         assert_eq!(base.state(), WallpaperState::Initializing);
         assert!(base.hwnd().is_none());
-        assert_eq!(base.scaling_mode(), ScalingMode::Fit);
+        assert_eq!(base.scaling_mode, ScalingMode::Fit);
         assert_eq!(base.pipe_name(), "mirrorstar-test-pipe");
         assert!(base.process_pid().is_none());
     }
@@ -600,7 +593,7 @@ mod tests {
         assert_eq!(base.state(), WallpaperState::Terminated);
 
         base.set_scaling_mode(ScalingMode::Stretch);
-        assert_eq!(base.scaling_mode(), ScalingMode::Stretch);
+        assert_eq!(base.scaling_mode, ScalingMode::Stretch);
     }
 
     #[test]

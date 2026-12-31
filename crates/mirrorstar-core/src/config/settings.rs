@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::wallpaper::{GifMemoryStrategy, ScalingMode};
 
 /// 应用配置
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     /// 多屏排列（顶层布局策略，DR-2 / 多屏排列布局域）：per_monitor | all_same | span。
     /// 独立于轮换调度，属于"显示器布局策略"层；旧版 `[rotation] arrangement` 由
@@ -39,8 +39,6 @@ pub struct AppConfig {
     /// 采用宽松反序列化：未知取值回退默认（`per_monitor`）并 warn，不使整份配置失败。
     #[serde(default, deserialize_with = "de_arrangement_lenient")]
     pub arrangement: Arrangement,
-    #[serde(default)]
-    pub general: GeneralConfig,
     #[serde(default)]
     pub audio: AudioConfig,
     #[serde(default)]
@@ -129,32 +127,12 @@ impl AppConfig {
     }
 }
 
-/// 通用配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GeneralConfig {
-    /// 开机自启
-    #[serde(default)]
-    pub auto_start: bool,
-    /// 关闭窗口时最小化到托盘
-    #[serde(default = "default_true")]
-    pub minimize_to_tray: bool,
-}
-
-impl Default for GeneralConfig {
-    fn default() -> Self {
-        Self {
-            auto_start: false,
-            minimize_to_tray: default_true(),
-        }
-    }
-}
-
 fn default_true() -> bool {
     true
 }
 
 /// 音频配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioConfig {
     /// 全局音量 (0.0 ~ 1.0)
     #[serde(default = "default_volume")]
@@ -246,7 +224,7 @@ pub enum FullscreenAction {
 }
 
 /// 暂停配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PauseConfig {
     /// 全屏时处置策略（默认终止）
     ///
@@ -291,7 +269,7 @@ pub enum Arrangement {
 ///
 /// 以「显示器 id → 缩放模式」映射持久化每屏缩放模式；特殊键 `"all"` 表示
 /// 「全部显示器 / 新显示器兜底」。`BTreeMap` 保证序列化顺序稳定。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScalingConfig {
     /// display_id → 缩放模式；特殊键 "all" 表示「全部显示器 / 新显示器兜底」。
     ///
@@ -430,7 +408,7 @@ impl VideoQuality {
 }
 
 /// 视频配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoConfig {
     /// 硬件解码
     #[serde(default = "default_true")]
@@ -484,7 +462,7 @@ fn default_speed() -> f32 {
 }
 
 /// GIF 配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GifConfig {
     /// GIF 内存管理策略
     #[serde(default)]
@@ -565,9 +543,15 @@ fn default_gif_keep_frames() -> usize {
 /// GIF 内存预算默认值（MB）
 const DEFAULT_GIF_MEMORY_MB: usize = 40;
 /// GIF 内存预算下限（MB），低于此值大 GIF 几乎无法解码
-const MIN_GIF_MEMORY_MB: usize = 10;
+///
+/// `pub`：命令层（src-tauri，外部 crate）在写入前用同一区间做硬校验（SD-44），
+/// 避免越界值被 `GifConfig::validate` 静默回退默认（前端收到 Ok 但实际存了默认值），
+/// 也避免未校验值先写入引擎 GIF 内存策略。
+pub const MIN_GIF_MEMORY_MB: usize = 10;
 /// GIF 内存预算上限（MB），防止用户设置过大导致 OOM
-const MAX_GIF_MEMORY_MB_LIMIT: usize = 500;
+///
+/// `pub`：同 [`MIN_GIF_MEMORY_MB`]，供命令层硬校验。
+pub const MAX_GIF_MEMORY_MB_LIMIT: usize = 500;
 
 fn default_gif_max_memory_mb() -> usize {
     DEFAULT_GIF_MEMORY_MB
@@ -577,7 +561,7 @@ fn default_gif_max_memory_mb() -> usize {
 ///
 /// 配置壁纸轮换调度器的全局开关、定时与采样算法。多屏排列（`arrangement`）已提升为
 /// 顶层 [`AppConfig::arrangement`]（布局策略层），不再属于本配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RotationConfig {
     /// 全局主开关；false 时仍执行"开机恢复当前壁纸"（见设计 §9）
     #[serde(default)]
@@ -664,16 +648,6 @@ mod tests {
     #[test]
     fn app_config_default_values() {
         let config = AppConfig::default();
-
-        // general
-        assert!(
-            !config.general.auto_start,
-            "auto_start should default to false"
-        );
-        assert!(
-            config.general.minimize_to_tray,
-            "minimize_to_tray should default to true"
-        );
 
         // audio
         assert!(
@@ -774,10 +748,6 @@ quality = "balanced"
     fn app_config_toml_roundtrip() {
         let config = AppConfig {
             arrangement: Arrangement::PerMonitor,
-            general: GeneralConfig {
-                auto_start: true,
-                minimize_to_tray: false,
-            },
             audio: AudioConfig {
                 volume: 0.5,
                 muted: true,
@@ -805,11 +775,6 @@ quality = "balanced"
         let toml_str = toml::to_string_pretty(&config).expect("serialize config");
         let deserialized: AppConfig = toml::from_str(&toml_str).expect("deserialize config");
 
-        assert_eq!(deserialized.general.auto_start, config.general.auto_start);
-        assert_eq!(
-            deserialized.general.minimize_to_tray,
-            config.general.minimize_to_tray
-        );
         assert!((deserialized.audio.volume - config.audio.volume).abs() < f32::EPSILON);
         assert_eq!(deserialized.audio.muted, config.audio.muted);
         assert_eq!(
@@ -847,8 +812,6 @@ quality = "balanced"
 "#;
         let config: AppConfig = toml::from_str(toml_str).expect("deserialize empty tables");
 
-        assert!(!config.general.auto_start);
-        assert!(config.general.minimize_to_tray);
         assert!((config.audio.volume - 0.8).abs() < f32::EPSILON);
         assert!(!config.audio.muted);
         assert_eq!(config.pause.fullscreen_action, FullscreenAction::Terminate);
@@ -867,11 +830,6 @@ quality = "balanced"
         let config: AppConfig = toml::from_str("").expect("deserialize empty string");
         let default = AppConfig::default();
 
-        assert_eq!(config.general.auto_start, default.general.auto_start);
-        assert_eq!(
-            config.general.minimize_to_tray,
-            default.general.minimize_to_tray
-        );
         assert!((config.audio.volume - default.audio.volume).abs() < f32::EPSILON);
         assert_eq!(config.audio.muted, default.audio.muted);
         assert_eq!(

@@ -117,6 +117,76 @@ impl WebRenderer {
         }
     }
 
+    /// `play()` 的实际启动流程；任一步失败直接返回错误，由外层 `play` 包装层统一
+    /// `terminate()` 清理已启动的 wp-proc（SD-32）。
+    fn play_inner(&mut self) -> Result<(), crate::MirrorStarError> {
+        // revive 时沿用运行时设定：进程重建前先同步 PauseSender 中用户实时调整后的
+        // 音量/静音，避免回到配置初始值（配置仅在新建时种入）。
+        if let Some(sender) = &self.base.pause_sender {
+            self.volume = sender.volume();
+            self.muted = sender.is_muted();
+        }
+
+        // 1. 构建并启动 wp-proc 进程
+        let args = self.build_wp_proc_args();
+        let pid = self.base.start_process(args)?;
+        tracing::info!(pid, "wp-proc 进程已启动");
+
+        // 2. 连接 IPC（v41-W-006：重试 40 次，每次间隔 200ms = 8s 最大等待，
+        //    覆盖 WebView2 冷启动典型场景，慢速环境失败时调用方返回错误让用户重试）
+        let mut ipc = WpProcIpcClient::new(self.base.pipe_name());
+        if let Err(e) = ipc.connect(WP_PROC_CONNECT_RETRIES, WP_PROC_CONNECT_INTERVAL_MS) {
+            tracing::error!(error = %e, pid, "wp-proc IPC 连接失败");
+            return Err(e);
+        }
+        *self.ipc.lock().unwrap_or_else(|e| e.into_inner()) = Some(ipc);
+        tracing::info!("wp-proc IPC 已连接");
+
+        // 3. 发送 Play 命令（确保 WebView2 已就绪）
+        //    先在锁内完成 IPC 交互并释放锁（外层清理的 terminate() 也要取同一把
+        //    ipc 锁，不可持锁返回错误）。
+        let play_result = {
+            let mut ipc_guard = self.ipc.lock().unwrap_or_else(|e| e.into_inner());
+            match ipc_guard.as_mut() {
+                Some(ipc) => {
+                    let result = ipc.play(&self.source);
+                    if result.is_ok() {
+                        // best-effort 下发初始音量/静音（失败仅告警，不阻断 play）
+                        if let Err(e) = ipc.set_volume(self.volume) {
+                            tracing::warn!(error = %e, volume = self.volume, "网页壁纸下发初始音量失败（已跳过）");
+                        }
+                        if self.muted {
+                            if let Err(e) = ipc.toggle_mute() {
+                                tracing::warn!(error = %e, "网页壁纸下发初始静音失败（已跳过）");
+                            }
+                        }
+                    }
+                    result
+                }
+                None => Ok(()),
+            }
+        };
+        if let Err(e) = play_result {
+            tracing::error!(error = %e, pid, "wp-proc Play 命令下发失败");
+            return Err(e);
+        }
+
+        // 4. 查找 wp-proc 窗口（最大 2s）
+        let Some(hwnd) = SubprocessRendererBase::find_window_by_title(pid, &self.title) else {
+            tracing::error!(pid, "未能在超时内找到 wp-proc 窗口");
+            return Err(crate::MirrorStarError::DesktopIntegration(format!(
+                "未能在超时内找到 wp-proc 窗口 (pid={})",
+                pid
+            )));
+        };
+        self.base.set_hwnd(Some(hwnd));
+        tracing::info!(hwnd = ?hwnd, "已找到 wp-proc 窗口");
+
+        self.base.set_state(WallpaperState::Playing);
+        tracing::info!("网页壁纸开始播放");
+        Ok(())
+    }
+
     /// 构建 wp-proc 启动参数
     fn build_wp_proc_args(&self) -> Vec<String> {
         // 获取屏幕大小作为初始窗口尺寸
@@ -158,56 +228,21 @@ impl WebRenderer {
 
 impl WallpaperRenderer for WebRenderer {
     fn play(&mut self) -> Result<(), crate::MirrorStarError> {
-        // revive 时沿用运行时设定：进程重建前先同步 PauseSender 中用户实时调整后的
-        // 音量/静音，避免回到配置初始值（配置仅在新建时种入）。
-        if let Some(sender) = &self.base.pause_sender {
-            self.volume = sender.volume();
-            self.muted = sender.is_muted();
-        }
-
-        // 1. 构建并启动 wp-proc 进程
-        let args = self.build_wp_proc_args();
-        let pid = self.base.start_process(args)?;
-        tracing::info!(pid, "wp-proc 进程已启动");
-
-        // 2. 连接 IPC（v41-W-006：重试 40 次，每次间隔 200ms = 8s 最大等待，
-        //    覆盖 WebView2 冷启动典型场景，慢速环境失败时调用方返回错误让用户重试）
-        let mut ipc = WpProcIpcClient::new(self.base.pipe_name());
-        ipc.connect(WP_PROC_CONNECT_RETRIES, WP_PROC_CONNECT_INTERVAL_MS)?;
-        *self.ipc.lock().unwrap_or_else(|e| e.into_inner()) = Some(ipc);
-        tracing::info!("wp-proc IPC 已连接");
-
-        // 3. 发送 Play 命令（确保 WebView2 已就绪）
-        {
-            let mut ipc_guard = self.ipc.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref mut ipc) = *ipc_guard {
-                ipc.play(&self.source)?;
-                // best-effort 下发初始音量/静音（失败仅告警，不阻断 play）
-                if let Err(e) = ipc.set_volume(self.volume) {
-                    tracing::warn!(error = %e, volume = self.volume, "网页壁纸下发初始音量失败（已跳过）");
+        match self.play_inner() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // SD-32：任一失败分支统一清理已启动的 wp-proc 子进程（含回收 WebView2
+                // UserDataFolder），避免残留进程 / 磁盘缓存；保留原始错误返回。
+                // 收口在包装层而非各分支：新增失败路径天然受本清理覆盖。
+                if let Err(cleanup_err) = self.terminate() {
+                    tracing::warn!(
+                        error = %cleanup_err,
+                        "网页壁纸播放失败后清理子进程也失败"
+                    );
                 }
-                if self.muted {
-                    if let Err(e) = ipc.toggle_mute() {
-                        tracing::warn!(error = %e, "网页壁纸下发初始静音失败（已跳过）");
-                    }
-                }
+                Err(e)
             }
         }
-
-        // 4. 查找 wp-proc 窗口（最大 2s）
-        let hwnd =
-            SubprocessRendererBase::find_window_by_title(pid, &self.title).ok_or_else(|| {
-                crate::MirrorStarError::DesktopIntegration(format!(
-                    "未能在超时内找到 wp-proc 窗口 (pid={})",
-                    pid
-                ))
-            })?;
-        self.base.set_hwnd(Some(hwnd));
-        tracing::info!(hwnd = ?hwnd, "已找到 wp-proc 窗口");
-
-        self.base.set_state(WallpaperState::Playing);
-        tracing::info!("网页壁纸开始播放");
-        Ok(())
     }
 
     fn pause(&mut self) -> Result<(), crate::MirrorStarError> {
@@ -753,8 +788,8 @@ mod tests {
 
     /// 验证 wp-proc IPC 连接超时已缩短到 8s 以内。
     ///
-    /// v41-W-006 降级修复：`set_wallpaper` 持有 engine 锁期间调用
-    /// `construct_renderer`，IPC 等待首帧阻塞其他命令（pause/resume/set_volume）。
+    /// v41-W-006 降级修复：旧同步路径在 engine 锁内调用 `construct_renderer`，
+    /// IPC 等待首帧会阻塞 pause/resume 等快速命令（现共享编排已改为锁外构建）。
     /// 原 `WP_PROC_CONNECT_RETRIES = 100` * `WP_PROC_CONNECT_INTERVAL_MS = 200` = 20s
     /// 兜底，持锁 20s 不可接受。修复后缩短到 8s（40 * 200ms）。
     /// Wave v9-C：重试间隔降至 50ms，重试次数调整为 160 次（160 * 50ms = 8s），
@@ -771,7 +806,7 @@ mod tests {
         assert!(
             total_secs <= max_allowed_secs,
             "v41-W-006: IPC 连接总超时应 ≤ 8s（实际: {}ms = {}s），\
-             原 20s 超时在 set_wallpaper 持锁期间阻塞其他命令",
+             原 20s 超时会在旧同步路径持锁期间阻塞其他命令",
             total_ms,
             total_secs
         );

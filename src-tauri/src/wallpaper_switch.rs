@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use crate::commands::wallpaper::{ComGuard, DisplaySettingGuard};
 use mirrorstar_core::config::ConfigManager;
+use mirrorstar_core::ui_proto::events as ui_events;
 use mirrorstar_core::wallpaper::manager::{
     construct_renderer, determine_wallpaper_mode_with_workerw_override, WallpaperMode,
 };
@@ -118,9 +119,9 @@ pub(crate) struct SwitchPolicy {
     /// 目标屏**无旧壁纸**时，是否在构建前清除系统壁纸。
     ///
     /// 必须按调用方保留改动前语义：
-    /// - 手动「设为壁纸」：改动前 `create_and_play_renderer` 恒 `clear_native=true`，故为 `true`；
-    /// - 调度器轮播：改动前回退路径 `set_wallpaper` 传入 `pending.clear_native`
-    ///   （关闭后恒 `false`），故为 `false`。
+    /// - 手动「设为壁纸」：改动前旧异步入口恒 `clear_native=true`，故为 `true`；
+    /// - 调度器轮播：三阶段回退路径关闭旧壁纸后不再提前清除（历史 `pending.clear_native`
+    ///   恒为 `false`），故为 `false`。
     ///
     /// 注意 `clear_native_wallpaper` 是**整机** SPI：轮播若误清，会把其它显示器
     /// 正在使用的 Native 壁纸一并清空，且构建期露出黑屏。
@@ -136,6 +137,12 @@ impl SwitchPolicy {
     };
     /// 调度器轮播：不同步播放设置；无旧壁纸时保持系统壁纸（不清）。
     pub const SCHEDULER: Self = Self {
+        sync_playback_settings: false,
+        clear_native_when_no_old: false,
+    };
+    /// 缩放模式变更重建（视频屏）：沿用引擎已同步的播放设置种子，不额外从配置
+    /// 同步；缩放重建只作用于已有壁纸的显示器，不涉及无旧壁纸时的系统壁纸清除。
+    pub const SCALING: Self = Self {
         sync_playback_settings: false,
         clear_native_when_no_old: false,
     };
@@ -199,7 +206,7 @@ pub(crate) async fn switch_wallpaper(
                 message: &'a str,
             }
             if let Err(e) = app.emit(
-                "wallpaper-loading",
+                ui_events::WALLPAPER_LOADING,
                 WebLoadingPayload {
                     display_id,
                     message: "正在初始化网页壁纸引擎，预计 5-15 秒...",
@@ -232,7 +239,7 @@ pub(crate) async fn switch_wallpaper(
             let src = source.clone();
             tokio::task::spawn_blocking(move || {
                 let mut eng = engine.blocking_lock();
-                eng.set_wallpaper(&display, &src, wallpaper_type, scaling_mode)
+                eng.set_native_wallpaper_for_display(&display, &src, wallpaper_type, scaling_mode)
             })
             .await
             .map_err(|e| MirrorStarError::TaskJoin(format!("任务 join 失败: {}", e)))??;
@@ -264,7 +271,7 @@ pub(crate) async fn switch_wallpaper(
                         );
                     }
                 }
-                eng.prepare_atomic_swap(display_id, source, wallpaper_type)
+                eng.prepare_atomic_swap(display_id)
             };
 
             let pending = match prepared {
@@ -353,8 +360,10 @@ async fn legacy_workerw_switch(
     scaling_mode: ScalingMode,
     policy: SwitchPolicy,
 ) -> Result<SwitchOutcome, MirrorStarError> {
-    // 必须在 prepare 之前取"是否有旧壁纸"：无旧壁纸时保留旧的"先清系统壁纸"语义。
-    let (had_old, pending) = {
+    // SD-45：先建后关——锁内取配置快照/旧壁纸存在性后，锁外先构建新渲染器；
+    // 构建失败（WebView2/mpv 冷启动失败等）时旧壁纸原封不动（此前先 prepare 关旧，
+    // 构建失败即留下"旧壁纸已关、新壁纸未设"的半更新）。构建成功后再锁内关旧并嵌入。
+    let (config, build_clear_native) = {
         let mut eng = engine.lock().await;
         let had_old = eng.has_wallpaper(display_id);
         if policy.sync_playback_settings {
@@ -363,25 +372,22 @@ async fn legacy_workerw_switch(
                 eng.set_playback_settings(cfg.audio.volume, cfg.audio.muted, cfg.video.speed);
             }
         }
-        let pending = eng.prepare_set_wallpaper(display_id, source, wallpaper_type)?;
-        (had_old, pending)
+        let config = eng.renderer_config();
+        // 无旧壁纸时的清除语义必须按调用方保留（见 [`SwitchPolicy::clear_native_when_no_old`]）：
+        // - 手动：构建前清（改动前旧异步入口恒 clear）；
+        // - 轮播：不清（历史回退路径关闭旧壁纸后 `pending.clear_native` 恒为 false）。
+        // 有旧壁纸时构建阶段不提前清除原生壁纸；
+        // 旧 Native → 新动态仍由 `prepare_set_wallpaper` 的 `defer_clear_native` 在嵌入后补清。
+        let build_clear_native = if had_old {
+            false
+        } else {
+            policy.clear_native_when_no_old
+        };
+        (config, build_clear_native)
     };
-
-    // 无旧壁纸时的清除语义必须按调用方保留（见 [`SwitchPolicy::clear_native_when_no_old`]）：
-    // - 手动：构建前清（改动前 `create_and_play_renderer` 恒 clear）；
-    // - 轮播：不清（改动前回退 `set_wallpaper` 传 `pending.clear_native=false`）。
-    // 旧 Native → 新动态仍走 `defer_clear_native`（新窗嵌入后由
-    // `complete_set_wallpaper` 补清除），构建期间保持系统壁纸可见。
-    let build_clear_native = if had_old {
-        pending.clear_native
-    } else {
-        policy.clear_native_when_no_old
-    };
-    let defer_clear_native = pending.defer_clear_native;
-    let config = pending.config;
 
     let build_source = source.clone();
-    let renderer = tokio::task::spawn_blocking(move || {
+    let mut renderer = tokio::task::spawn_blocking(move || {
         let _com = ComGuard::new();
         construct_renderer(
             &build_source,
@@ -396,15 +402,192 @@ async fn legacy_workerw_switch(
 
     {
         let mut eng = engine.lock().await;
+        let pending = match eng.prepare_set_wallpaper(display_id, source, wallpaper_type) {
+            Ok(pending) => pending,
+            Err(e) => {
+                // 关闭旧壁纸失败：丢弃已构建的新渲染器，避免进程/窗口泄漏；旧壁纸登记已回滚。
+                let _ = renderer.terminate();
+                return Err(e);
+            }
+        };
         eng.complete_set_wallpaper(
             renderer,
             display_id,
             source,
             wallpaper_type,
-            defer_clear_native,
+            pending.defer_clear_native,
         )?;
+        // SD-04：legacy 路径（Web / 纯模式 / 无旧窗回退）成功后按实际生效缩放写回记忆，
+        // 与原子交换 / Native 路径对齐，避免后续轮换静默退回默认 Fill。
+        eng.note_applied_scaling(display_id, scaling_mode);
     }
     Ok(SwitchOutcome::Switched)
+}
+
+/// 缩放模式变更单屏执行：视频屏走共享切换编排重建（锁外构建 / 原子交换），
+/// 其余屏（Native / GIF / WorkerW Image / 无活跃壁纸）直接同步应用。
+///
+/// 视频屏重建时故意**不预先写入新缩放记忆**：`switch_wallpaper` 的 `same_target`
+/// 通过比较当前生效缩放与新值判断是否需要重建；成功后由换槽 / 三阶段路径
+/// `note_applied_scaling` 写回新值（SD-04），任何失败都保持旧壁纸与旧模式。
+pub(crate) async fn apply_scaling_mode_to_display(
+    engine: &Arc<tokio::sync::Mutex<WallpaperEngine>>,
+    display_id: &str,
+    mode: ScalingMode,
+) -> Result<(), MirrorStarError> {
+    let (video_source, original_mode) = {
+        let eng = engine.lock().await;
+        (
+            eng.video_source_for(display_id),
+            eng.scaling_mode_for(display_id),
+        )
+    };
+
+    let Some(source) = video_source else {
+        // 非视频屏：一次性记录缩放记忆并应用（Native SPI / GIF/Image 渲染器）。
+        let mut eng = engine.lock().await;
+        return eng.set_scaling_mode(display_id, mode);
+    };
+
+    tracing::info!(
+        display_id,
+        ?mode,
+        original_mode = ?original_mode,
+        "视频壁纸切换缩放模式，经共享编排重建"
+    );
+    match switch_wallpaper(
+        SwitchEnv {
+            app: None,
+            config_manager: None,
+        },
+        engine,
+        display_id,
+        &source,
+        WallpaperType::Video,
+        mode,
+        SwitchPolicy::SCALING,
+    )
+    .await
+    {
+        Ok(SwitchOutcome::Switched | SwitchOutcome::Skipped) => Ok(()),
+        Ok(SwitchOutcome::Busy) => Err(MirrorStarError::DesktopIntegration(format!(
+            "显示器 {} 正在切换壁纸，请稍后再试",
+            display_id
+        ))),
+        Err(e) => {
+            // 共享编排失败时旧壁纸占位 / 先建后关均保持旧壁纸与旧模式，无需二次回退。
+            tracing::warn!(
+                display_id,
+                error = %e,
+                original_mode = ?original_mode,
+                "视频缩放重建失败，保持原壁纸与原模式"
+            );
+            Err(MirrorStarError::DesktopIntegration(format!(
+                "切换缩放模式失败（已保持原模式 {:?}）：{}",
+                original_mode, e
+            )))
+        }
+    }
+}
+
+/// 逐屏应用 core `sync_scaling_modes` 返回的待重建视频屏。
+///
+/// 配置同步路径（`update_config` / 热重载）在释放 engine 锁后调用；单屏失败仅记录
+/// warn（core 已把该屏记忆保持在调用前生效值，与实际运行态一致）。
+pub(crate) async fn rebuild_pending_scaling_modes(
+    engine: &Arc<tokio::sync::Mutex<WallpaperEngine>>,
+    pending: Vec<(String, ScalingMode)>,
+) {
+    for (display_id, mode) in pending {
+        if let Err(e) = apply_scaling_mode_to_display(engine, &display_id, mode).await {
+            tracing::warn!(
+                display_id = %display_id,
+                error = %e,
+                mode = ?mode,
+                "配置同步缩放模式到视频壁纸失败，保留原模式"
+            );
+        }
+    }
+}
+
+/// 对全部活跃显示器应用缩放模式（`display_id = "all"` 广播语义 + SD-16 整批回滚）。
+///
+/// 单屏失败记录 warn 并继续其余屏，最终返回首错；任一屏失败时把已成功屏运行态
+/// 回滚到调用前模式，并将引擎缩放记忆整体恢复为调用前快照（清掉本次写入的精确键
+/// 与 `"all"` 变更）。全部成功后才写 `"all"` 兜底键。
+pub(crate) async fn apply_scaling_mode_for_all(
+    engine: &Arc<tokio::sync::Mutex<WallpaperEngine>>,
+    mode: ScalingMode,
+) -> Result<(), MirrorStarError> {
+    let apply_one = |display_id: String, m: ScalingMode| {
+        let engine = Arc::clone(engine);
+        async move { apply_scaling_mode_to_display(&engine, &display_id, m).await }
+    };
+    apply_scaling_mode_for_all_with(engine, mode, &apply_one).await
+}
+
+/// 广播缩放编排通用实现（`apply_one` 便于单元测试注入逐屏结果）。
+async fn apply_scaling_mode_for_all_with<F, Fut>(
+    engine: &Arc<tokio::sync::Mutex<WallpaperEngine>>,
+    mode: ScalingMode,
+    apply_one: &F,
+) -> Result<(), MirrorStarError>
+where
+    F: Fn(String, ScalingMode) -> Fut + Sync,
+    Fut: std::future::Future<Output = Result<(), MirrorStarError>> + Send,
+{
+    let (originals, old_modes) = {
+        let eng = engine.lock().await;
+        let originals: Vec<(String, ScalingMode)> = eng
+            .active_display_ids()
+            .iter()
+            .map(|id| (id.clone(), eng.scaling_mode_for(id)))
+            .collect();
+        (originals, eng.scaling_modes_snapshot())
+    };
+
+    let mut first_err: Option<MirrorStarError> = None;
+    for (id, _) in &originals {
+        if let Err(e) = apply_one(id.clone(), mode).await {
+            tracing::warn!(
+                display_id = %id,
+                error = %e,
+                "广播缩放模式对单个显示器失败，继续处理其余显示器"
+            );
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+
+    if let Some(e) = first_err {
+        // SD-16：回滚已成功显示器运行态到原模式（失败屏自身已保持 / 回滚原模式）。
+        for (id, original) in &originals {
+            let current = {
+                let eng = engine.lock().await;
+                eng.scaling_mode_for(id)
+            };
+            if current != *original {
+                if let Err(rollback_err) = apply_one(id.clone(), *original).await {
+                    tracing::error!(
+                        display_id = %id,
+                        error = %rollback_err,
+                        "广播缩放失败后回滚该显示器运行态到原模式失败"
+                    );
+                }
+            }
+        }
+        // 整体恢复缩放记忆快照（同时清掉本次成功屏写入的精确键与 "all" 变更）。
+        let mut eng = engine.lock().await;
+        eng.restore_scaling_modes_snapshot(&old_modes);
+        return Err(e);
+    }
+
+    // 全部成功：最后写 "all" 兜底键（无精确项 / 无活跃显示器时生效），
+    // 避免循环内各屏 original_mode 被新 "all" 污染。
+    let mut eng = engine.lock().await;
+    eng.record_all_scaling_mode(mode);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -470,5 +653,201 @@ mod tests {
         const { assert!(!SwitchPolicy::SCHEDULER.clear_native_when_no_old) };
         const { assert!(SwitchPolicy::MANUAL.sync_playback_settings) };
         const { assert!(!SwitchPolicy::SCHEDULER.sync_playback_settings) };
+        // 缩放重建沿用引擎已同步的播放设置种子，不涉及无旧壁纸时的系统壁纸清除。
+        const { assert!(!SwitchPolicy::SCALING.clear_native_when_no_old) };
+        const { assert!(!SwitchPolicy::SCALING.sync_playback_settings) };
+    }
+
+    // ── 缩放模式编排测试（共享切换编排） ──────────────────────────────────
+
+    use mirrorstar_core::wallpaper::{
+        create_pause_channel, PauseCommand, PauseSender, WallpaperRenderer, WallpaperState,
+    };
+    use mirrorstar_core::{DesktopIntegrator, VolumeControl};
+    use windows::Win32::Foundation::HWND;
+
+    /// 壳层缩放编排测试用 Mock 渲染器（hwnd=None 跳过 WorkerW 嵌入）
+    struct MockRenderer {
+        state: WallpaperState,
+        scaling_mode_calls: Arc<std::sync::Mutex<Vec<ScalingMode>>>,
+        pause_sender: Option<PauseSender>,
+        _rx: Option<tokio::sync::mpsc::UnboundedReceiver<PauseCommand>>,
+    }
+
+    impl MockRenderer {
+        fn new() -> (Self, Arc<std::sync::Mutex<Vec<ScalingMode>>>) {
+            let (sender, rx, _shared) = create_pause_channel();
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    state: WallpaperState::Initializing,
+                    scaling_mode_calls: Arc::clone(&calls),
+                    pause_sender: Some(sender),
+                    _rx: Some(rx),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl WallpaperRenderer for MockRenderer {
+        fn play(&mut self) -> Result<(), MirrorStarError> {
+            self.state = WallpaperState::Playing;
+            Ok(())
+        }
+        fn pause(&mut self) -> Result<(), MirrorStarError> {
+            self.state = WallpaperState::Paused;
+            Ok(())
+        }
+        fn resume(&mut self) -> Result<(), MirrorStarError> {
+            self.state = WallpaperState::Playing;
+            Ok(())
+        }
+        fn set_position(
+            &mut self,
+            _x: i32,
+            _y: i32,
+            _w: i32,
+            _h: i32,
+        ) -> Result<(), MirrorStarError> {
+            Ok(())
+        }
+        fn terminate(&mut self) -> Result<(), MirrorStarError> {
+            self.state = WallpaperState::Terminated;
+            Ok(())
+        }
+        fn hwnd(&self) -> Option<HWND> {
+            None
+        }
+        fn state(&self) -> WallpaperState {
+            self.state
+        }
+        fn set_scaling_mode(&mut self, mode: ScalingMode) {
+            self.scaling_mode_calls.lock().unwrap().push(mode);
+        }
+        fn create_pause_sender(&mut self, _display_id: &str) -> Option<PauseSender> {
+            self.pause_sender.take()
+        }
+    }
+
+    fn create_test_engine() -> Arc<tokio::sync::Mutex<WallpaperEngine>> {
+        let desktop = Arc::new(std::sync::Mutex::new(DesktopIntegrator::new()));
+        let volume_control = Arc::new(std::sync::Mutex::new(VolumeControl::new_disabled()));
+        Arc::new(tokio::sync::Mutex::new(WallpaperEngine::new(
+            desktop,
+            volume_control,
+        )))
+    }
+
+    #[tokio::test]
+    async fn apply_scaling_mode_for_all_applies_to_every_active_display() {
+        // 广播缩放应作用于全部活跃显示器（此处用 Gif 走核心同步应用）
+        let engine = create_test_engine();
+        let (r1, calls1) = MockRenderer::new();
+        let (r2, calls2) = MockRenderer::new();
+        {
+            let mut eng = engine.lock().await;
+            let src1 = WallpaperSource::File("/a.gif".to_string());
+            let src2 = WallpaperSource::File("/b.gif".to_string());
+            eng.embed_and_register_renderer(
+                Box::new(r1),
+                r"\\.\DISPLAY1",
+                &src1,
+                WallpaperType::Gif,
+            )
+            .unwrap();
+            eng.embed_and_register_renderer(
+                Box::new(r2),
+                r"\\.\DISPLAY2",
+                &src2,
+                WallpaperType::Gif,
+            )
+            .unwrap();
+        }
+
+        apply_scaling_mode_for_all(&engine, ScalingMode::Tile)
+            .await
+            .unwrap();
+
+        assert_eq!(*calls1.lock().unwrap(), vec![ScalingMode::Tile]);
+        assert_eq!(*calls2.lock().unwrap(), vec![ScalingMode::Tile]);
+        let eng = engine.lock().await;
+        assert_eq!(eng.scaling_mode_for(r"\\.\DISPLAY1"), ScalingMode::Tile);
+        assert_eq!(eng.scaling_mode_for(r"\\.\DISPLAY2"), ScalingMode::Tile);
+        assert_eq!(eng.scaling_mode_for("all"), ScalingMode::Tile);
+    }
+
+    #[tokio::test]
+    async fn apply_scaling_mode_for_all_no_active_displays_records_all_fallback() {
+        // 无活跃显示器时仍写 "all" 兜底键，供后续新显示器 / 无精确项回退使用。
+        let engine = create_test_engine();
+        apply_scaling_mode_for_all(&engine, ScalingMode::Center)
+            .await
+            .unwrap();
+        let eng = engine.lock().await;
+        assert_eq!(eng.scaling_mode_for("all"), ScalingMode::Center);
+        assert_eq!(eng.scaling_mode_for(r"\\.\DISPLAY9"), ScalingMode::Center);
+    }
+
+    #[tokio::test]
+    async fn sd16_broadcast_scaling_rolls_back_all_on_partial_failure() {
+        // SD-16：广播缩放任一分屏失败 → 已成功屏运行态与缩放记忆整体回滚。
+        let engine = create_test_engine();
+        let (r_gif, calls_gif) = MockRenderer::new();
+        let (r_vid, _calls_vid) = MockRenderer::new();
+        {
+            let mut eng = engine.lock().await;
+            let src_gif = WallpaperSource::File("/a.gif".to_string());
+            let src_vid = WallpaperSource::File("/b.mp4".to_string());
+            eng.embed_and_register_renderer(
+                Box::new(r_gif),
+                "display_gif",
+                &src_gif,
+                WallpaperType::Gif,
+            )
+            .unwrap();
+            eng.embed_and_register_renderer(
+                Box::new(r_vid),
+                "display_vid",
+                &src_vid,
+                WallpaperType::Video,
+            )
+            .unwrap();
+        }
+
+        // 注入逐屏结果：Gif 屏走核心同步应用；视频屏新模式下重建失败（旧模式/旧壁纸保持）。
+        let fake_apply = |display_id: String, m: ScalingMode| {
+            let engine = Arc::clone(&engine);
+            async move {
+                if display_id == "display_vid" && m == ScalingMode::Tile {
+                    return Err(MirrorStarError::DesktopIntegration(
+                        "模拟视频缩放重建失败".to_string(),
+                    ));
+                }
+                let mut eng = engine.lock().await;
+                eng.set_scaling_mode(&display_id, m)
+            }
+        };
+        let result = apply_scaling_mode_for_all_with(&engine, ScalingMode::Tile, &fake_apply).await;
+        assert!(result.is_err(), "任一显示器失败应返回 Err");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("模拟视频缩放重建失败"),
+            "应返回首个错误"
+        );
+        // Gif 屏先成功应用 Tile 后被回滚到原模式 Fill
+        assert_eq!(
+            *calls_gif.lock().unwrap(),
+            vec![ScalingMode::Tile, ScalingMode::Fill]
+        );
+        let eng = engine.lock().await;
+        assert_eq!(eng.scaling_mode_for("display_gif"), ScalingMode::Fill);
+        assert_eq!(eng.scaling_mode_for("display_vid"), ScalingMode::Fill);
+        assert!(
+            eng.scaling_modes_snapshot().is_empty(),
+            "缩放记忆应整体恢复为调用前快照（不残留新 all 键）"
+        );
     }
 }

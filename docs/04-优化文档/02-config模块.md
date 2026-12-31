@@ -18,7 +18,7 @@ config 模块是 mirrorstar-core 的配置与壁纸库管理中枢，聚合六�
 |---|---|---|
 | mod.rs | 47 | 模块导出与 `pub use` 重导出 |
 | manager.rs | 3280 | `ConfigManager` 实现、`WallpaperEntry`/`WallpaperLibrary`/`DisplayInfo` 数据模型、`atomic_write`、`normalize_path_key`、`read_bounded_utf8_file`、`invoke_callback_safe`、`save_with_dirty_rollback`、配置加载错误类型、`#[cfg(test)] mod tests` |
-| settings.rs | 1406 | `AppConfig` 及子配置（`GeneralConfig`/`AudioConfig`/`PauseConfig`/`ScalingConfig`/`VideoConfig`/`GifConfig`/`RotationConfig`）与各 `validate()` 范围校验 |
+| settings.rs | 1406 | `AppConfig` 及子配置（`AudioConfig`/`PauseConfig`/`ScalingConfig`/`VideoConfig`/`GifConfig`/`RotationConfig`；`GeneralConfig` 已按 SD-41 移除）与各 `validate()` 范围校验 |
 | hot_reload.rs | 551 | `start_watching`/`reload_config_and_library`/`start_periodic_save`/`shutdown_periodic_save`/`stop_watching` |
 | detect.rs | 173 | `detect_wallpaper_type`（扩展名检测；内容魔数检测与 `detect_html` 已移除） |
 | thumbnail.rs | 1245 | `generate_thumbnail`/`generate_video_thumbnail`/`thumbnail_cache_path`/`escape_cli_input`/`find_mpv_frame`，及 `TmpDirGuard`/`TmpFileGuard` RAII 守卫 |
@@ -333,7 +333,7 @@ config 模块采用**便携数据根**设计：所有用户数据都被集中收
 | D-1 | playback.rs:110-114 | `impl Default for PlaybackStore` 无任何调用方 | 全仓无 `PlaybackStore::default()`；调度器用 `PlaybackStore::new()`（scheduler.rs:118） | Low | ✅ 已清理（删除） |
 | D-2 | manager.rs::resolve_pool | `resolve_pool`（pub）零生产调用方 | 清理前仅 manager.rs 单测 + mod.rs 重导出，生产走 `get_pool` | Medium | ✅ 已清理（删除，见 audit-over-abstraction-and-redundancy Task 1.2） |
 | D-3 | manager.rs:117 | `WallpaperEntry.groups` 生产恒写 `Vec::new()`，仅测试读取 | 构造全空（commands/wallpaper.rs:601、scheduler.rs:1564）；池成员实际由 `Pool.member_ids` 承载 | Medium | ⏳ 待确认（serde schema） |
-| D-4 | settings.rs:137/140 | `GeneralConfig.auto_start` / `minimize_to_tray` 持久化却从未被读取 | 全仓仅测试/文档命中；自启真实来源为 OS 插件（commands/system.rs:170,190） | Medium | ⏳ 待确认（schema 变更） |
+| D-4 | settings.rs:137/140 | `GeneralConfig.auto_start` / `minimize_to_tray` 持久化却从未被读取 | 全仓仅测试/文档命中；自启真实来源为 OS 插件（commands/system.rs:170,190） | Medium | ✅ 已修复（SD-41：移除死字段与 `[general]` 分区；旧配置含该表仍可解析忽略；自启唯一真相为 OS 注册表 + `toggle_auto_start` / `get_auto_start_status`） |
 | D-5 | mod.rs:46-49 | 4 个零外部引用重导出：`resolve_pool`/`WallpaperLibrary`/`WallpaperMetadata`/`PLAYBACK_SCHEMA_VERSION` | 全仓无 `config::<符号>` 引用 | Low | 🟡 部分清理（resolve_pool 重导出已删除；其余 3 项仍无外部引用，保留待确认） |
 | D-6 | manager.rs:849 | 注释残留「ffmpeg 抽帧失败」，实现已是 mpv | 全仓 `ffmpeg` 仅命中 docs 与本注释 | Low | ✅ 已清理（改注释为 mpv） |
 | D-7 | docs/04-优化文档 | 文档仍引用已不存在的 `is_ffmpeg_available`/`TmpFrameGuard`/`escape_ffmpeg_input` | 代码零命中，仅 docs 命中 | Low | 归入本轮文档同步 |

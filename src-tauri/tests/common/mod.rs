@@ -202,6 +202,7 @@ pub fn make_test_entry(
         file_size: 0,
         metadata: None,
         groups: Vec::new(),
+        source_path: None,
         normalized_path: String::new(),
     }
 }

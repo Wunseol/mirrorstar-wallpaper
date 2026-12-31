@@ -30,31 +30,12 @@ use mirrorstar_core::MirrorStarError;
 
 use super::UiProcessManager;
 
-/// 需要转发到 UI 进程的壳侧事件全集（15 个）。
+/// 需要转发到 UI 进程的壳侧事件全集。
 ///
-/// 该常量是事件桥的**唯一事实来源**：新增壳侧事件时在此追加一项即可被转发；
-/// 测试 [`tests::forwarded_events_cover_alignment_table`] 断言集合完整且无重复。
-pub const FORWARDED_EVENTS: &[&str] = &[
-    "wallpaper-added",
-    "wallpaper-removed",
-    "wallpaper-updated",
-    "wallpaper-thumbnail-failed",
-    "wallpaper-source-missing",
-    "wallpaper-state-changed",
-    "wallpaper-rotated",
-    "wallpaper-loading",
-    "wallpaper-gif-oversized",
-    "config-changed",
-    "config-load-error",
-    "desktop-status-changed",
-    "audio-disabled",
-    // 显示器热插拔（`scheduler.rs` 的 `Why::DisplayCheck` 分支每 3s 轮询，
-    // 仅集合真变化时发射）；UI 侧 `store.rs::apply_event` 已消费该事件。
-    "displays-changed",
-    // 排列迁移 / 布局重建完成（`scheduler.rs` 的 `arr_changed` 分支发射）；
-    // UI 侧 `main.rs` 收到后重拉 `get_unit_states`，避免单元行停留在迁移前快照。
-    "units-changed",
-];
+/// 直接引用共享事件注册表 `mirrorstar_core::ui_proto::events::ALL`（唯一定义源）：
+/// 新增壳侧事件时在 core `events.rs` 添加常量并登记到 `ALL`，本常量与 UI 处理点
+/// 一并跟随；测试 [`tests::forwarded_events_cover_alignment_table`] 锁定集合一致。
+pub const FORWARDED_EVENTS: &[&str] = mirrorstar_core::ui_proto::events::ALL;
 
 /// 订阅全部 [`FORWARDED_EVENTS`] 并转发为协议推送（setup 中调用一次）。
 pub fn install_event_forwarding(app: &AppHandle, manager: std::sync::Arc<UiProcessManager>) {
@@ -130,15 +111,23 @@ async fn dispatch(
         "update_config" => crate::commands::update_config(state!(), p.require("config")?)
             .await
             .and_then(to_json),
+        "patch_config" => crate::commands::patch_config(state!(), p.require("patch")?)
+            .await
+            .and_then(to_json),
 
         // ── system ────────────────────────────────────────────────────────────
         "get_displays" => crate::commands::get_displays(state!()).and_then(to_json),
         // 诊断命令：新 UI 可不消费，但保持可调用（与命令面 1:1，避免"漏一条"）。
         "get_memory_report" => crate::commands::get_memory_report().and_then(to_json),
+        // 启动期一次性通知补拉（SD-13）：UI 启动快照经此命令获取音频降级 / 配置加载失败。
+        "get_startup_notices" => crate::commands::get_startup_notices(state!()).and_then(to_json),
         "report_lifecycle_mark" => {
             crate::commands::report_lifecycle_mark(p.require("label")?).and_then(to_json)
         }
         "check_desktop_status" => crate::commands::check_desktop_status(state!())
+            .await
+            .and_then(to_json),
+        "get_interaction_mode" => crate::commands::get_interaction_mode(state!())
             .await
             .and_then(to_json),
         "set_interaction_mode" => {
@@ -199,21 +188,8 @@ async fn dispatch(
                 .await
                 .and_then(to_json)
         }
-        "set_volume" => {
-            crate::commands::set_volume(state!(), p.get("display_id")?, p.require("volume")?)
-                .await
-                .and_then(to_json)
-        }
-        "toggle_mute" => crate::commands::toggle_mute(state!(), p.get("display_id")?)
-            .await
-            .and_then(to_json),
-        // 幂等静音（显式目标值）：设置面板使用此命令，避免 toggle 语义在
-        // 「无活跃壁纸 / 界面与引擎短暂不一致」时翻转方向错误。
-        "set_mute" => {
-            crate::commands::set_mute(state!(), p.get("display_id")?, p.require("muted")?)
-                .await
-                .and_then(to_json)
-        }
+        // 旧分项命令 set_volume / set_mute / set_speed 已下线（只改运行态、不落盘，
+        // 与原子写入口双口径）；播放设置统一走 apply_playback_setting。
         // N1 原子命令：音量/静音/速度「落盘 + 广播运行态」单命令完成。
         // 三个参数均可选（缺省即 None），但至少一个有效值（由命令层校验）。
         "apply_playback_setting" => crate::commands::apply_playback_setting(
@@ -235,16 +211,6 @@ async fn dispatch(
         .and_then(to_json),
         "get_wallpaper_state" => {
             crate::commands::get_wallpaper_state(state!(), p.get("display_id")?)
-                .await
-                .and_then(to_json)
-        }
-        "set_scaling_mode" => {
-            crate::commands::set_scaling_mode(state!(), p.get("display_id")?, p.require("mode")?)
-                .await
-                .and_then(to_json)
-        }
-        "set_speed" => {
-            crate::commands::set_speed(state!(), p.get("display_id")?, p.require("speed")?)
                 .await
                 .and_then(to_json)
         }
@@ -339,9 +305,87 @@ mod tests {
     use super::*;
     use serde::Deserialize;
 
+    /// 提取 `lib.rs::generate_handler![...]` 中注册的命令名（按出现顺序）。
+    fn tauri_handler_command_names() -> Vec<String> {
+        let src = include_str!("../lib.rs");
+        let marker = "generate_handler![";
+        let start = src.find(marker).expect("lib.rs 应包含 generate_handler!") + marker.len();
+        let end = src[start..]
+            .find("])")
+            .expect("generate_handler! 应以 ]) 结束")
+            + start;
+        src[start..end]
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .map(|line| line.trim_end_matches(',').to_string())
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+
+    /// 提取 `bridge.rs::dispatch` 中 `match command` 的字符串分支命令名。
+    fn bridge_dispatch_command_names() -> Vec<String> {
+        let src = include_str!("bridge.rs");
+        let start = src
+            .find("async fn dispatch(")
+            .expect("bridge.rs 应包含 dispatch 函数");
+        let end = src[start..]
+            .find("\n}\n")
+            .expect("dispatch 函数应有顶层结束花括号")
+            + start;
+        let body = &src[start..=end];
+        body.lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix('"')?;
+                let quote = rest.find('"')?;
+                let after = rest[quote + 1..].trim_start();
+                if after.starts_with("=>") {
+                    Some(rest[..quote].to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dispatch_commands_match_tauri_generate_handler() {
+        // 命令表双维护保障：bridge 协议分发必须与 lib.rs 的 Tauri 注册表 1:1。
+        let mut registered = tauri_handler_command_names();
+        let mut bridged = bridge_dispatch_command_names();
+        assert!(!registered.is_empty(), "应能解析到 generate_handler! 命令");
+        assert!(!bridged.is_empty(), "应能解析到 bridge dispatch 命令");
+
+        for (label, list) in [
+            ("generate_handler! ", &registered),
+            ("bridge dispatch ", &bridged),
+        ] {
+            let mut sorted = list.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(sorted.len(), list.len(), "{label}不得有重复命令名");
+        }
+
+        registered.sort();
+        bridged.sort();
+        assert_eq!(
+            bridged, registered,
+            "bridge dispatch 命令集合必须与 lib.rs generate_handler! 完全一致"
+        );
+        assert!(
+            bridged.iter().any(|cmd| cmd == "get_startup_notices"),
+            "启动通知补拉命令必须经 bridge 可达"
+        );
+    }
+
     #[test]
     fn forwarded_events_cover_alignment_table() {
-        // 15 个事件：数量、无重复、与壳侧各发射点集合逐字一致。
+        // 转发集合必须与共享事件注册表完全一致（防止新事件漏接桥接转发）。
+        assert_eq!(
+            FORWARDED_EVENTS,
+            mirrorstar_core::ui_proto::events::ALL,
+            "事件桥转发集合必须等于共享事件注册表"
+        );
         assert_eq!(FORWARDED_EVENTS.len(), 15, "事件桥应覆盖 15 个壳侧事件");
         let mut sorted = FORWARDED_EVENTS.to_vec();
         sorted.sort_unstable();

@@ -13,7 +13,8 @@ use crate::wallpaper::{
 
 use super::gdi_base::{
     create_wallpaper_window, get_initial_window_rect, paint_with_double_buffer,
-    register_window_class_once, try_handle_common_messages, GdiRendererBase,
+    register_window_class_once, should_forward_scaling_mode, try_handle_common_messages,
+    GdiRendererBase,
 };
 use super::gdi_cache::GdiCache;
 use super::gif_decode::{
@@ -58,7 +59,7 @@ const GIF_TIMER_ID: usize = 1;
 /// 不进入消息循环，避免窗口泄漏（详见 `gif_wallpaper_thread` 中 send 失败处理）。
 ///
 /// 15s 为宽松上界：正常 GIF 首帧解码 <1s，窗口创建 <100ms；大 GIF（50MB）
-/// 首帧解码约 2-3s。`set_wallpaper` 的 IPC 超时为 20s，此处 15s 留 5s
+/// 首帧解码约 2-3s。渲染器启动 IPC 超时为 20s，此处 15s 留 5s
 /// 缓冲给 IPC 层。
 const PLAY_RESULT_RECV_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -189,7 +190,7 @@ pub struct GifRenderer {
     /// 首帧绘制完成标志（false → 首次 WM_PAINT 后 true）。
     ///
     /// 原子交换（DR-33）阶段 B 由 `poll_first_frame_ready` 读取，确保换槽前新窗首帧
-    /// 已绘制并可见；非原子交换路径（普通 set_wallpaper）不等待该标志，行为不变。
+    /// 已绘制并可见；三阶段回退路径不等待该标志，行为不变。
     first_frame_ready: Arc<AtomicBool>,
 }
 
@@ -422,7 +423,8 @@ impl WallpaperRenderer for GifRenderer {
 
     fn set_scaling_mode(&mut self, mode: ScalingMode) {
         self.base.set_scaling_mode(mode);
-        if self.base.state() == WallpaperState::Playing {
+        // SD-24：Paused 也要下发 SetScalingMode（壁纸线程的 scaling_mode 只在命令中同步）。
+        if should_forward_scaling_mode(self.base.state()) {
             if let Err(e) = self.send_command(GifCommand::SetScalingMode(mode)) {
                 tracing::error!("GIF 缩放模式切换失败: {}", e);
             }
@@ -1727,7 +1729,7 @@ mod tests {
 
     /// v41-W-019: 验证 `PLAY_RESULT_RECV_TIMEOUT` 常量为 15s
     ///
-    /// 超时值需与 `set_wallpaper` 的 IPC 超时（20s）协调：
+    /// 超时值需与渲染器启动 IPC 超时（20s）协调：
     /// - 过短：大 GIF 首帧解码可能误超时
     /// - 过长：超过 IPC 超时后 IPC 层先报错，内部超时无意义
     ///
@@ -1737,7 +1739,7 @@ mod tests {
         assert_eq!(
             PLAY_RESULT_RECV_TIMEOUT,
             std::time::Duration::from_secs(15),
-            "PLAY_RESULT_RECV_TIMEOUT 应为 15s（与 set_wallpaper IPC 超时 20s 协调）"
+            "PLAY_RESULT_RECV_TIMEOUT 应为 15s（与渲染器启动 IPC 超时 20s 协调）"
         );
     }
 

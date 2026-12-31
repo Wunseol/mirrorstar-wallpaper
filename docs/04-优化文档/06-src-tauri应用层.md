@@ -9,7 +9,10 @@
 > - **2026-10-11 深度审查复核（历史）**：当时实际源文件数已增至 **20**（约 14,115 行），本文件 §1~§5 的历史数字多为失真，详见新增 **§6 深度审查**。
 > - **2026-11-04 复核**：当前实际源文件数为 **21**（含新增 `single_instance.rs`，约 **15,110** 行），§1.1/§1.2 已按当前代码校正。
 > - **2026-11-24 复核**：**21** 个源文件；`tauri::generate_handler!` 注册命令 **39** 个（config 4 / rotation 12 / system 8 / wallpaper 15），此前 **36** 为历史值。
+> - **2026-12-31 入口收敛复核**：旧播放写命令 `set_volume` / `set_mute` / `set_speed` 已下线（播放设置统一走 `apply_playback_setting`），`generate_handler!` 注册命令 **37** 个（config 5 / rotation 12 / system 10 / wallpaper 10；Task 2.3 新增 `patch_config` 字段 patch 提交）；壁纸遗留 API `create_and_play_renderer` / `prepare_for_wallpaper` 与 core 同步 `set_wallpaper` 已删除，WorkerW 设置与视频缩放重建统一由 `wallpaper_switch` 共享编排执行（锁外构建 / 原子交换）。§1~§5 的旧数字保留为历史记录，当前契约以本注与 `docs/03` 总览为准。
 
+> **注（2026-12-31 入口收敛）**：旧播放写命令 `set_volume` / `set_mute` / `set_speed` 已下线；新增 `patch_config` 字段 patch 提交命令。当前命令注册表以 `src-tauri/src/lib.rs::generate_handler!` 与 bridge dispatch 1:1 一致性测试为准。
+>
 > **注（主窗口原生 UI 重构后，2026-10-02）**：本文涉及的主窗口 WebView2 相关实现（`WebviewWindowBuilder`、`MAIN_WINDOW_BROWSER_ARGS`、`webview_memory` 挂起/裁剪、CSP、`wpfile://`）已随主窗口重构**移除**；壳不再创建 WebView2 主窗口，主窗口改由 `mirrorstar-ui.exe`（Slint）承载。本文保留为历史记录。
 
 ## 1. 模块概览 / 现状 与 文件清单
@@ -18,7 +21,7 @@
 
 `src-tauri` 应用层是镜星壁纸的 Windows 客户端壳，承担五项核心职责：
 
-1. **Tauri 命令层**：通过 `#[tauri::command]` 把 **39** 个前端可调用命令（壁纸生命周期 15 / 配置管理 4 / 系统控制 8 / 轮播 12）封装为对 `mirrorstar-core`（`ConfigManager` / `WallpaperEngine` / `DesktopIntegrator`）的薄封装。（原文记 24 个、2026-10-11 复核记 36 个均为历史值，2026-11-24 复核为 39。）
+1. **Tauri 命令层**：通过 `#[tauri::command]` 把 **37** 个前端可调用命令（壁纸生命周期 10 / 配置管理 5 / 系统控制 10 / 轮播 12）封装为对 `mirrorstar-core`（`ConfigManager` / `WallpaperEngine` / `DesktopIntegrator`）的薄封装。（原文记 24 个、2026-10-11 复核记 36 个、2026-11-24 复核记 39 个均为历史值；2026-12-31 复核见顶部注。）
 2. **Win32 平台集成**：启动四类后台监控线程——全屏检测（`SetWinEventHook` 系统/对象事件 + 500ms QUNS/前台根轻量探针 + 2s 全量兜底 + 400ms 会话确认）、Explorer 重启监控（`TaskbarCreated` 消息窗口）、WorkerW 兜底检查（5 分钟间隔）、视频卡帧存活看护（`liveness_watchdog`）；处理 `WM_POWERBROADCAST` 电源事件。
 3. **进程生命周期管理**：`run()` 顺序初始化 COM（STA）→ DesktopIntegrator → WorkerW 预初始化线程 → VolumeControl → WallpaperEngine → ConfigManager → 监控线程 → Tauri Builder；另含新增的**轮播调度器（`scheduler.rs`）**与 **UI 子进程托管（`ui_process/`，管理 `mirrorstar-ui.exe`）**。`perform_shutdown_blocking` 按 LIFO 顺序 + 幂等守卫 + 多个超时上界统一清理。
 4. **前端事件桥接**：通过 `app.emit(...)` 把后端状态变更（壁纸增删改 / 状态切换 / 桌面状态 / 配置变更 / 缩略图进度）通知前端；订阅 `WallpaperEngine::global_state_changed` broadcast 通道统一转发 `wallpaper-state-changed`。
@@ -35,10 +38,10 @@
 | 文件 | 行数 | 主要内容 |
 |---|---|---|
 | mod.rs | 124 | 命令模块导出（`pub use config::*; pub use rotation::*; pub use system::*; pub use wallpaper::*;`，4 个子模块） |
-| config.rs | 235 | 配置命令（`get_config` / `update_config` / `get_arrangement` / `update_arrangement`）+ `validate_config_fields` 字段范围校验（委托 `mirrorstar-core::config::validation`，ST-TD-005） |
+| config.rs | 480 | 配置命令（`get_config` / `update_config` / `patch_config` / `get_arrangement` / `update_arrangement`）+ `validate_config_fields` 字段范围校验（委托 `mirrorstar-core::config::validation`，ST-TD-005）+ `commit_config_and_sync` 共用落盘/同步 helper 与 patch 深合并（Task 2.3） |
 | rotation.rs | 233 | 轮播命令 12 个（`get_rotation_config` / `update_rotation_config` / `list_pools` / `create_pool` / `update_pool` / `delete_pool` / `reorder_pools` / `get_unit_states` / `set_active_pool` / `set_rotation_enabled` / `next_wallpaper` / `prev_wallpaper`）**（原文档缺失）** |
 | system.rs | 262 | 系统级命令 8 个（`get_displays` / `get_memory_report` / `report_lifecycle_mark` / `check_desktop_status` / `set_interaction_mode` / `open_file_dialog` / `toggle_auto_start` / `get_auto_start_status`；原文档所列 `toggle_interaction` / `quit_app` **已不存在**）+ ST-002 回调式文件对话框 |
-| wallpaper.rs | 2183 | 壁纸生命周期命令（注册 15 个，含新增 `set_mute` / `apply_playback_setting` / `apply_scaling_mode`；2026-10-11 复核记 12 个为历史值）+ `ComGuard` RAII + `DisplaySettingGuard` 防竞态 + `validate_wallpaper_file_path` / `validate_volume` / `validate_speed` / `parse_scaling_mode` 纯函数 + 36 个单元测试 |
+| wallpaper.rs | 2835 | 壁纸生命周期命令（2026-12-31 复核注册 10 个：`get_wallpapers` / `reorder_wallpapers` / `add_wallpaper` / `remove_wallpaper` / `set_wallpaper` / `pause_wallpaper` / `resume_wallpaper` / `apply_playback_setting` / `apply_scaling_mode` / `get_wallpaper_state`；旧 `set_volume` / `set_mute` / `set_speed` 已下线，原记 15/12 个为历史值）+ `ComGuard` RAII + `DisplaySettingGuard` 防竞态 + `validate_wallpaper_file_path` / `validate_volume` / `validate_speed` / `parse_scaling_mode` / `apply_config_transaction` / `broadcast_targets` 等辅助 |
 
 #### platform/
 | 文件 | 行数 | 主要内容 |
@@ -478,7 +481,7 @@
 | FD-PLAT-2 | 低 | `platform/liveness_watchdog.rs:103-105,149` + `lib.rs:643` | `start_liveness_watchdog` 返回 `Option<JoinHandle<()>>`，唯一调用方 `let _ =` 丢弃 | 待确认（模块文档明示「随 runtime 结束、不显式停止」，非缺陷） |
 | FD-SCHED-1 | 低 | `scheduler.rs:254` | `pub(crate) fn flush_playback` 仅本文件内部调用（175/187/206/248/406/429/505/525/537/564），无跨模块调用方 | 待确认（可见性可收窄） |
 | FD-SCHED-2 | 低 | `scheduler.rs:98` | `pub store: PlaybackStore` 字段全仓仅 `self.store.save(...)`（:259）使用 | 待确认（涉及 `pub` 字段布局） |
-| FD-SCHED-3 | 低 | `scheduler.rs:88-91` | `pub struct RotatedPayload` 及 `pub key`/`pub wallpaper_id` 仅本文件 `emit_rotated`（1276-1286）构造 | 待确认（事件负载契约，稳妥保留） |
+| FD-SCHED-3 | 低 | `scheduler.rs:88-91` | `pub struct RotatedPayload` 及 `pub key`/`pub wallpaper_id` 仅本文件 `emit_rotated`（1276-1286）构造 | 待确认（事件负载契约，稳妥保留；SD-49 已补 `source` 字段区分 auto/manual/boot 来源） |
 | FD-CMD-1/2 | 信息 | `commands/*` | 39 个 `#[tauri::command]` 全部注册（2026-10-11 复核时 36 个为历史快照）；私有/`pub(crate)` helper 调用方齐全 | 无死代码 |
 | — | 信息 | `create_or_show_main_window` | `src-tauri/src/` 与 `tests/` 内**已无定义与调用**（被 UI 子进程方案取代），仅残留 `docs/` | 文档陈旧（见 6.5） |
 

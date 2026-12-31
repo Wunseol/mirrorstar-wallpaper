@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use mirrorstar_core::layout::ALL_UNIT_KEY;
+use mirrorstar_core::ui_proto::events as ui_events;
 use mirrorstar_core::{
     Arrangement, ConfigManager, PauseReason, ScalingMode, WallpaperSource, WallpaperType,
 };
@@ -149,8 +150,8 @@ struct GifOversizedPayload<'a> {
 ///
 /// 此函数需在持有 engine 锁后调用，以读取 `first_active_display_id()`。
 ///
-/// T03: 已统一用于 pause_wallpaper / resume_wallpaper / set_volume / toggle_mute /
-/// get_wallpaper_state / set_scaling_mode / set_speed 全部 7 个快速路径命令。
+/// T03: 已统一用于 pause_wallpaper / resume_wallpaper / get_wallpaper_state /
+/// apply_scaling_mode 等命令的 display_id 解析。
 ///
 /// `fix-manual-wallpaper-display-id`：本函数改为 core
 /// `WallpaperEngine::resolve_display_id` 的薄封装（单一真相源），回退链新增
@@ -529,6 +530,21 @@ pub async fn add_wallpaper(
             ))
         })?;
 
+    // SD-53 / UC-004 3c：按规范化路径去重（同时比对托管 file_path 与导入时记录的
+    // 原始 source_path，覆盖外部文件重复拖入的场景）。命中则幂等返回既有 id，
+    // 不重复复制文件、不追加卡片。
+    if let Some(existing_id) = state
+        .config_manager
+        .find_wallpaper_by_normalized_path(&file_path)
+    {
+        tracing::info!(
+            path = %file_path,
+            id = %existing_id,
+            "壁纸已在库中，跳过重复添加"
+        );
+        return Ok(existing_id);
+    }
+
     let id = uuid::Uuid::new_v4().to_string();
     let added_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -542,12 +558,15 @@ pub async fn add_wallpaper(
     // 外部文件统一复制进托管库 $APPDATA/mirrorstar/wallpapers/{id}/{filename}，
     // 使壁纸库自包含（源文件被移动 / 删除后已管理条目仍可用）。
     // 若源文件已在 data_dir 下（例如用户重新添加已管理的文件），跳过复制避免重复占用空间。
+    // SD-53：外部来源路径记录进 entry.source_path 供后续去重匹配。
+    let mut source_path: Option<String> = None;
     let file_path = {
         let data_dir = ConfigManager::data_dir()?;
         if is_path_within_data_dir(&file_path, &data_dir) {
             // 源文件已在 $APPDATA/mirrorstar/ 下，直接使用原路径
             file_path
         } else {
+            source_path = Some(file_path.clone());
             // 提取原始文件名（路径已校验为绝对路径且文件存在，file_name 正常情况不为 None）
             let original_filename = std::path::Path::new(&file_path)
                 .file_name()
@@ -589,6 +608,7 @@ pub async fn add_wallpaper(
         file_size,
         metadata: None,
         groups: Vec::new(),
+        source_path,
         // 派生字段，由 ConfigManager::add_wallpaper 内部计算覆盖
         normalized_path: String::new(),
     };
@@ -599,8 +619,11 @@ pub async fn add_wallpaper(
     // 避免全量 refreshWallpaperList（IPC 重拉 + 全量 DOM 重建）
     state.config_manager.add_wallpaper(entry.clone())?;
     state.config_manager.flush_library()?;
+    // SD-02：新增壁纸后唤醒调度器失效重建采样器，使新图立即进入轮换候选
+    // （否则旧洗牌袋 / 顺序游标耗尽前新图不参与轮换）。
+    state.scheduler.wake.notify_waiters();
 
-    if let Err(e) = app.emit("wallpaper-added", entry) {
+    if let Err(e) = app.emit(ui_events::WALLPAPER_ADDED, entry) {
         tracing::warn!(error = %e, "emit wallpaper-added 失败：前端 UI 可能不刷新");
     }
 
@@ -661,13 +684,15 @@ pub async fn add_wallpaper(
                         // 避免全量 refreshWallpaperList 导致所有可见卡片重新 hydrate
                         match config_manager_clone.get_wallpaper(&id_clone) {
                             Some(updated) => {
-                                if let Err(e) = app_clone.emit("wallpaper-updated", updated) {
+                                if let Err(e) =
+                                    app_clone.emit(ui_events::WALLPAPER_UPDATED, updated)
+                                {
                                     tracing::warn!(error = %e, "emit wallpaper-updated 失败：前端 UI 可能不刷新");
                                 }
                             }
                             None => {
                                 // 未找到条目（异常），fallback 到空 payload 触发前端全量刷新
-                                if let Err(e) = app_clone.emit("wallpaper-updated", ()) {
+                                if let Err(e) = app_clone.emit(ui_events::WALLPAPER_UPDATED, ()) {
                                     tracing::warn!(error = %e, "emit wallpaper-updated 失败：前端 UI 可能不刷新");
                                 }
                             }
@@ -694,7 +719,7 @@ pub async fn add_wallpaper(
                                     "孤儿壁纸条目：源文件缺失，跳过失败弹窗并保留条目（等待用户处理）"
                                 );
                                 if let Err(emit_err) = app_clone.emit(
-                                    "wallpaper-source-missing",
+                                    ui_events::WALLPAPER_SOURCE_MISSING,
                                     SourceMissingPayload {
                                         id: &id_clone,
                                         file_path: &file_path_clone,
@@ -713,13 +738,16 @@ pub async fn add_wallpaper(
                                 // emit 完整 entry 供前端增量更新（功能上等同缩略图生成成功分支）
                                 match config_manager_clone.get_wallpaper(&id_clone) {
                                     Some(updated) => {
-                                        if let Err(e) = app_clone.emit("wallpaper-updated", updated)
+                                        if let Err(e) =
+                                            app_clone.emit(ui_events::WALLPAPER_UPDATED, updated)
                                         {
                                             tracing::warn!(error = %e, "emit wallpaper-updated 失败：前端 UI 可能不刷新");
                                         }
                                     }
                                     None => {
-                                        if let Err(e) = app_clone.emit("wallpaper-updated", ()) {
+                                        if let Err(e) =
+                                            app_clone.emit(ui_events::WALLPAPER_UPDATED, ())
+                                        {
                                             tracing::warn!(error = %e, "emit wallpaper-updated 失败：前端 UI 可能不刷新");
                                         }
                                     }
@@ -728,7 +756,7 @@ pub async fn add_wallpaper(
                             ThumbnailFailureKind::Unrecoverable => {
                                 // 仅不可恢复的 IO / 其它错误才 emit 失败事件通知前端展示降级占位图
                                 if let Err(emit_err) = app_clone.emit(
-                                    "wallpaper-thumbnail-failed",
+                                    ui_events::WALLPAPER_THUMBNAIL_FAILED,
                                     ThumbnailFailedPayload {
                                         file_path: &file_path_clone,
                                         error: e.to_string(),
@@ -780,6 +808,9 @@ pub async fn remove_wallpaper(
     wallpaper_id: String,
     delete_file: bool,
 ) -> Result<(), mirrorstar_core::MirrorStarError> {
+    // SD-09：纯净壁纸模式期间拒绝删除 / 关闭壁纸——被摘出置顶的渲染器一旦
+    // terminate，退出模式时回嵌会失败降级隐藏（与下一张 / 上一张同门控）。
+    ensure_not_pure_mode("remove_wallpaper")?;
     // 先从配置获取壁纸信息（用于判断是否正在运行）
     // 使用 get_wallpaper 按 id 查找，避免全量克隆 Vec<WallpaperEntry>
     let entry = state.config_manager.get_wallpaper(&wallpaper_id);
@@ -801,6 +832,10 @@ pub async fn remove_wallpaper(
     // 已删除壁纸的首帧（后续安全时机也不会再写入该失效首帧）。
     let cleared = crate::state::clear_latest_video_frame_if(&wallpaper_id);
     state.config_manager.flush_library()?;
+    // SD-02：唤醒调度器——主循环顶部 reconcile 清理已删引用后，对 current 为空的
+    // live 单元立即从池补位（否则删除正在显示的壁纸后桌面留空等下一个 interval）；
+    // Why::Wake 同时失效重建采样器，使删除立即可见、下一轮不选到已删条目。
+    state.scheduler.wake.notify_waiters();
     // 跟踪被清除且桌面已无任何存活壁纸：把桌面从已删除壁纸的首帧恢复为用户原壁纸。
     // engine 锁已释放，此时 SPI 写入无存活壁纸窗口（不会打掉动态壁纸），安全；
     // best-effort，失败仅 warn（配置已移除，用户意图已达成）。
@@ -875,7 +910,7 @@ pub async fn remove_wallpaper(
             }
         }
     }
-    if let Err(e) = app.emit("wallpaper-removed", wallpaper_id) {
+    if let Err(e) = app.emit(ui_events::WALLPAPER_REMOVED, wallpaper_id) {
         tracing::warn!(error = %e, "emit wallpaper-removed 失败：前端 UI 可能不刷新");
     }
     Ok(())
@@ -913,6 +948,38 @@ fn resolve_broadcast_targets(
     targets.sort();
     targets.dedup();
     targets
+}
+
+/// 遍历广播目标逐个执行异步设置：单目标失败记录 warn 并继续，最终返回首个错误。
+///
+/// 与 core 同步广播 helper `collect_per_display` 保持同一聚合语义；异步执行与
+/// 每目标成功副作用（如 `note_manual_set`）由 `op` 闭包完成。
+async fn broadcast_targets<F, Fut>(
+    targets: Vec<String>,
+    mut op: F,
+) -> Result<(), mirrorstar_core::MirrorStarError>
+where
+    F: FnMut(String) -> Fut + Send,
+    Fut: std::future::Future<Output = Result<(), mirrorstar_core::MirrorStarError>> + Send,
+{
+    let mut first_err: Option<mirrorstar_core::MirrorStarError> = None;
+    for target in targets {
+        let display_id_for_log = target.clone();
+        if let Err(e) = op(target).await {
+            tracing::warn!(
+                display_id = %display_id_for_log,
+                error = %e,
+                "广播设为壁纸对单个显示器失败，继续处理其余显示器"
+            );
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// 全局排列（AllSame / Span）下聚合各活跃显示器状态。
@@ -978,6 +1045,23 @@ fn tracking_display_for(state: &AppState, display: &str) -> Option<String> {
     }
 }
 
+/// 纯净壁纸模式守卫（SD-09）：模式内画面与置顶状态不可被壁纸集合 / 当前壁纸变更破坏。
+///
+/// 与调度器「下一张」/ 切池立即换图同门控：纯净模式中壁纸窗口已被摘出置顶，
+/// 此时 set / remove 路由到 Legacy 路径会关闭并重建渲染器，退出时回嵌失败降级隐藏。
+fn ensure_not_pure_mode(action: &str) -> Result<(), mirrorstar_core::MirrorStarError> {
+    if mirrorstar_core::pure_mode::is_active() {
+        tracing::info!(
+            action,
+            "纯净壁纸模式运行中，拒绝壁纸变更操作（模式内画面与置顶状态保持）"
+        );
+        return Err(mirrorstar_core::MirrorStarError::InvalidArgument {
+            reason: "纯净壁纸模式运行中，暂不能更换或删除壁纸".to_string(),
+        });
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn set_wallpaper(
     app: tauri::AppHandle,
@@ -986,6 +1070,8 @@ pub async fn set_wallpaper(
     display_id: Option<String>,
     scaling_mode: Option<ScalingMode>,
 ) -> Result<(), mirrorstar_core::MirrorStarError> {
+    // SD-09：纯净壁纸模式门控（见 ensure_not_pure_mode）。
+    ensure_not_pure_mode("set_wallpaper")?;
     // 使用 get_wallpaper 按 id 查找，避免全量克隆 Vec<WallpaperEntry>
     // v16-C-003: 壁纸不存在时不暴露内部 id，提示用户刷新列表（条目可能已被移除）
     let entry = state
@@ -1005,7 +1091,7 @@ pub async fn set_wallpaper(
     // 缺失时，活跃列表为空/不完整，只设置单屏会造成多屏不同步。
     // 仅在显示器拓扑枚举为空时才回退活跃列表 / 单一解析结果。
     // 逐个串行执行：每个显示器独立 acquire「设置中」guard，单个失败记录 warn 并继续，
-    // 最终返回首错（与 `set_scaling_mode_for_all` 的失败语义一致）。
+    // 最终返回首错（与共享编排 `apply_scaling_mode_for_all` 的失败语义一致）。
     if display_id.as_deref() == Some("all") {
         let connected_ids: Vec<String> = {
             let desktop = state.desktop.lock().unwrap_or_else(|e| e.into_inner());
@@ -1029,33 +1115,22 @@ pub async fn set_wallpaper(
         // 编排在循环外读一次即可（Arrangement 为 Copy，循环内复用，避免反复取 config 锁）。
         let arrangement = state.config_manager.get_config().arrangement;
 
-        let mut first_err: Option<mirrorstar_core::MirrorStarError> = None;
-        for target in targets {
-            match set_wallpaper_inner(&app, &state, &entry, target.clone(), scaling_mode).await {
-                Ok(()) => {
-                    // 手动设壁纸只经渲染引擎、不经过调度器采样；成功后回写单元状态，
-                    // 使后续「下一张」以用户实际看到的壁纸为锚点（DR-5 / DR-23）。
-                    state.scheduler.note_manual_set(
-                        &unit_key_for_display(arrangement, &target),
-                        &wallpaper_id,
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        display_id = %target,
-                        error = %e,
-                        "广播设为壁纸对单个显示器失败，继续处理其余显示器"
-                    );
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
+        return broadcast_targets(targets, |target| {
+            let app = &app;
+            let state = &state;
+            let entry = &entry;
+            let wallpaper_id = &wallpaper_id;
+            async move {
+                set_wallpaper_inner(app, state, entry, target.clone(), scaling_mode).await?;
+                // 手动设壁纸只经渲染引擎、不经过调度器采样；成功后回写单元状态，
+                // 使后续「下一张」以用户实际看到的壁纸为锚点（DR-5 / DR-23）。
+                state
+                    .scheduler
+                    .note_manual_set(&unit_key_for_display(arrangement, &target), wallpaper_id);
+                Ok(())
             }
-        }
-        return match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        };
+        })
+        .await;
     }
 
     // 统一 display-id 解析（单一真相源）：命令参数优先、其次条目记录、否则回退活跃/主屏。
@@ -1164,7 +1239,7 @@ async fn set_wallpaper_inner(
     // 播放可能不流畅（v15-B-005 同步解码兜底导致帧率下降）
     if gif_oversized {
         if let Err(e) = app.emit(
-            "wallpaper-gif-oversized",
+            ui_events::WALLPAPER_GIF_OVERSIZED,
             GifOversizedPayload {
                 display_id: &display_for_emit,
             },
@@ -1173,7 +1248,7 @@ async fn set_wallpaper_inner(
         }
     }
 
-    if let Err(e) = app.emit("wallpaper-state-changed", display_for_emit) {
+    if let Err(e) = app.emit(ui_events::WALLPAPER_STATE_CHANGED, display_for_emit) {
         tracing::warn!(error = %e, "emit wallpaper-state-changed 失败：前端 UI 可能不刷新");
     }
     Ok(())
@@ -1191,7 +1266,7 @@ pub async fn pause_wallpaper(
     // 直接使用 pause_wallpaper_fast 返回的 bool，消除额外的
     // has_pause_sender HashMap 查找。
     //
-    // T03: 与 set_volume / set_speed 等命令统一使用 resolve_display_id，
+    // T03: 与 get_wallpaper_state 等命令统一使用 resolve_display_id，
     // display_id 为 None 或空串时回退到 first_active_display_id，
     // 确保前端传 None 时 pause 能正确定位到当前活跃壁纸所在的显示器。
     //
@@ -1203,7 +1278,7 @@ pub async fn pause_wallpaper(
             engine.broadcast_pause_fast()?
         };
         for display in ignored {
-            if let Err(e) = app.emit("wallpaper-state-changed", display) {
+            if let Err(e) = app.emit(ui_events::WALLPAPER_STATE_CHANGED, display) {
                 tracing::warn!(error = %e, "emit wallpaper-state-changed 失败：前端 UI 可能不刷新");
             }
         }
@@ -1218,7 +1293,7 @@ pub async fn pause_wallpaper(
     };
 
     if !has_sender {
-        if let Err(e) = app.emit("wallpaper-state-changed", display) {
+        if let Err(e) = app.emit(ui_events::WALLPAPER_STATE_CHANGED, display) {
             tracing::warn!(error = %e, "emit wallpaper-state-changed 失败：前端 UI 可能不刷新");
         }
     }
@@ -1241,14 +1316,17 @@ pub async fn resume_wallpaper(
     let tray_resume = {
         let mut engine = state.wallpaper_engine.lock().await;
         if engine.pause_reasons_snapshot().contains(PauseReason::TRAY) {
-            Some(engine.resume_all_fast(PauseReason::TRAY)?)
+            let failed = engine.resume_all_fast(PauseReason::TRAY)?;
+            // SD-52：其他全局暂停原因（全屏 / 电池）仍活跃时托盘文本保持暂停。
+            let paused_after = !engine.pause_reasons_snapshot().is_empty();
+            Some((failed, paused_after))
         } else {
             None
         }
     };
-    if let Some(failed) = tray_resume {
+    if let Some((failed, paused_after)) = tray_resume {
         if failed.is_empty() {
-            crate::state::sync_tray_pause_ui(&state, false);
+            crate::state::sync_tray_pause_ui(&state, paused_after);
             state.scheduler.wake.notify_waiters();
         } else {
             // resume_all_fast 失败已回置 TRAY 位：托盘状态保持暂停，与位图一致
@@ -1275,11 +1353,11 @@ pub async fn resume_wallpaper(
     // 的显示器逐个 emit 状态兜底，语义与下方单显示器分支一致。
     if display_id.as_deref() == Some("all") {
         let ignored = {
-            let engine = state.wallpaper_engine.lock().await;
+            let mut engine = state.wallpaper_engine.lock().await;
             engine.broadcast_resume_fast()?
         };
         for display in ignored {
-            if let Err(e) = app.emit("wallpaper-state-changed", display) {
+            if let Err(e) = app.emit(ui_events::WALLPAPER_STATE_CHANGED, display) {
                 tracing::warn!(error = %e, "emit wallpaper-state-changed 失败：前端 UI 可能不刷新");
             }
         }
@@ -1287,78 +1365,19 @@ pub async fn resume_wallpaper(
     }
 
     let (has_sender, display) = {
-        let engine = state.wallpaper_engine.lock().await;
+        let mut engine = state.wallpaper_engine.lock().await;
         let display = resolve_display_id(display_id, &engine);
         let has_sender = engine.resume_wallpaper_fast(&display)?;
         (has_sender, display)
     };
 
     if !has_sender {
-        if let Err(e) = app.emit("wallpaper-state-changed", display) {
+        if let Err(e) = app.emit(ui_events::WALLPAPER_STATE_CHANGED, display) {
             tracing::warn!(error = %e, "emit wallpaper-state-changed 失败：前端 UI 可能不刷新");
         }
     }
 
     Ok(())
-}
-
-#[tauri::command]
-pub async fn set_volume(
-    state: State<'_, AppState>,
-    display_id: Option<String>,
-    volume: f32,
-) -> Result<(), mirrorstar_core::MirrorStarError> {
-    // T-004: 校验音量范围 [0.0, 1.0]，拒绝 NaN/Infinity
-    validate_volume(volume)?;
-    // 获取 engine 锁后调用快速路径方法（原生壁纸无 sender 时返回 Ok）
-    let engine = state.wallpaper_engine.lock().await;
-    // 特殊键 "all"：对全部活跃显示器逐个设置音量（广播语义）。
-    if display_id.as_deref() == Some("all") {
-        return engine.broadcast_set_volume_fast(volume);
-    }
-    // FE-001: display_id 为 None 或空串时回退到第一个活跃壁纸的 display_id
-    let display = resolve_display_id(display_id, &engine);
-    engine.set_volume_fast(&display, volume)
-}
-
-#[tauri::command]
-pub async fn toggle_mute(
-    state: State<'_, AppState>,
-    display_id: Option<String>,
-) -> Result<bool, mirrorstar_core::MirrorStarError> {
-    // 获取 engine 锁后调用快速路径方法
-    // toggle_mute_fast 现返回 Result<Option<bool>, MirrorStarError>：
-    //   Some(b) → 返回 b（新静音状态）
-    //   None    → 返回 false（无活跃壁纸/sender，中性响应，保持前端兼容）
-    let engine = state.wallpaper_engine.lock().await;
-    // 特殊键 "all"：对全部活跃显示器逐个切换静音（广播语义）。
-    if display_id.as_deref() == Some("all") {
-        let result = engine.broadcast_toggle_mute_fast()?;
-        return Ok(result.unwrap_or(false));
-    }
-    // FE-001: display_id 为 None 或空串时回退到第一个活跃壁纸的 display_id
-    let display = resolve_display_id(display_id, &engine);
-    let result = engine.toggle_mute_fast(&display)?;
-    Ok(result.unwrap_or(false))
-}
-
-/// 幂等设置静音状态（显式目标值），返回设置后的目标值。
-///
-/// 与 `toggle_mute` 的区别：调用方给出期望的最终状态，命令层不再做取反，
-/// 因此「无活跃壁纸」「重复点击」「界面与引擎短暂不一致」都不会翻转方向错误，
-/// 也从不会返回与目标相反的值（无 sender 时仍返回 `muted`，配置继续生效）。
-#[tauri::command]
-pub async fn set_mute(
-    state: State<'_, AppState>,
-    display_id: Option<String>,
-    muted: bool,
-) -> Result<bool, mirrorstar_core::MirrorStarError> {
-    let engine = state.wallpaper_engine.lock().await;
-    if display_id.as_deref() == Some("all") {
-        return engine.broadcast_set_mute_fast(muted);
-    }
-    let display = resolve_display_id(display_id, &engine);
-    engine.set_mute_fast(&display, muted)
 }
 
 #[tauri::command]
@@ -1385,60 +1404,6 @@ pub async fn get_wallpaper_state(
     Ok(engine.get_wallpaper_state_fast(&display))
 }
 
-#[tauri::command]
-pub async fn set_scaling_mode(
-    state: State<'_, AppState>,
-    display_id: Option<String>,
-    mode: ScalingMode,
-) -> Result<(), mirrorstar_core::MirrorStarError> {
-    let mut engine = state.wallpaper_engine.lock().await;
-
-    // 特殊键 "all"：对全部活跃显示器逐个应用缩放模式（广播语义）。
-    // 失败语义「记首错但继续」的选择理由见
-    // `WallpaperEngine::set_scaling_mode_for_all`。
-    if display_id.as_deref() == Some("all") {
-        return engine.set_scaling_mode_for_all(mode);
-    }
-
-    // FE-001: display_id 为 None 或空串时回退到第一个活跃壁纸的 display_id
-    let display = resolve_display_id(display_id, &engine);
-    engine.set_scaling_mode(&display, mode)?;
-
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn set_speed(
-    state: State<'_, AppState>,
-    display_id: Option<String>,
-    speed: f32,
-) -> Result<(), mirrorstar_core::MirrorStarError> {
-    // T-004: 校验播放速度范围 [0.25, 4.0]，拒绝 NaN/Infinity
-    validate_speed(speed)?;
-
-    // ST-005: 改为同步执行（与 set_volume 一致），避免 fire-and-forget JoinHandle
-    // 被 drop 导致 shutdown 后访问 engine 的风险。
-    //
-    // 原实现短暂持锁解析 display_id 后立即释放锁，再 spawn 后台任务执行
-    // engine.set_speed()。但 spawn 的 JoinHandle 未被 perform_shutdown_blocking
-    // 跟踪，shutdown 后任务可能仍在等待 engine 锁，并在 engine.shutdown() 之后
-    // 访问已关闭的 engine。
-    //
-    // 同步执行的阻塞窗口评估：set_speed 的 IPC 写入通常 <100ms，与 set_volume
-    // 一致，同步阻塞窗口可接受。原 fire-and-forget 优化的"避免串行瓶颈"在
-    // 实际场景中收益有限（set_speed 调用频率低，IPC 写入快）。
-    let mut engine = state.wallpaper_engine.lock().await;
-    // 特殊键 "all"：对全部活跃显示器逐个设置速度（广播语义）。
-    // 与 `set_volume` 保持一致——速度是全局配置，缺少本分支会导致全局排列下
-    // 命令静默落在不存在的 `"all"` 键上（界面已更新但画面不变）。
-    if display_id.as_deref() == Some("all") {
-        return engine.set_speed_for_all(speed).await;
-    }
-    // FE-001: display_id 为 None 或空串时回退到第一个活跃壁纸的 display_id
-    let display = resolve_display_id(display_id, &engine);
-    engine.set_speed(&display, speed).await
-}
-
 // ── 第二轮审查 N1/N2：落盘与运行态下发原子化 ─────────────────────────────────
 //
 // 背景：设置面板的音量/静音/速度/缩放原为「UI 发两条独立命令：先 update_config
@@ -1446,10 +1411,47 @@ pub async fn set_speed(
 // 永不自愈。以下两个原子命令在单命令内完成：
 //   校验 → 旧值快照 → update_config 落盘 → 广播运行态 → 失败回写旧配置。
 
+/// 配置事务统一提交：旧快照 → 修改副本 → 落盘 → 应用运行态 → 失败回写旧配置并回滚运行态。
+///
+/// `apply_runtime` 返回 `Err` 时先 `update_config(old)` 回写磁盘，再执行
+/// `rollback_runtime(old)` 恢复引擎种子 / 运行态；回写失败记 error 日志但仍返回原错误。
+async fn apply_config_transaction<M, A, FutA, R, FutR>(
+    config_manager: &ConfigManager,
+    label: &'static str,
+    mutate: M,
+    apply_runtime: A,
+    rollback_runtime: R,
+) -> Result<(), mirrorstar_core::MirrorStarError>
+where
+    M: FnOnce(&mut mirrorstar_core::AppConfig),
+    A: FnOnce() -> FutA,
+    FutA: std::future::Future<Output = Result<(), mirrorstar_core::MirrorStarError>>,
+    R: FnOnce(&mirrorstar_core::AppConfig) -> FutR,
+    FutR: std::future::Future<Output = ()>,
+{
+    let old_config = config_manager.get_config();
+    let mut new_config = old_config.clone();
+    mutate(&mut new_config);
+    config_manager.update_config(new_config)?;
+
+    if let Err(e) = apply_runtime().await {
+        if let Err(rollback_err) = config_manager.update_config(old_config.clone()) {
+            tracing::error!(
+                error = %rollback_err,
+                "{} 运行态应用失败后回写旧配置亦失败：磁盘配置可能与运行态不一致",
+                label
+            );
+        }
+        rollback_runtime(&old_config).await;
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// `apply_playback_setting` 参数校验（纯函数，便于单元测试）。
 ///
 /// - 三者至少提供一个，否则 InvalidArgument；
-/// - volume / speed 范围与 `set_volume` / `set_speed` 完全一致（复用同一校验函数）。
+/// - volume / speed 范围与配置校验完全一致（复用同一校验函数）。
 fn validate_playback_setting_args(
     volume: Option<f32>,
     muted: Option<bool>,
@@ -1485,51 +1487,78 @@ pub async fn apply_playback_setting(
 ) -> Result<(), mirrorstar_core::MirrorStarError> {
     validate_playback_setting_args(volume, muted, speed)?;
 
-    // 旧值快照：运行态下发失败时回写，消除「磁盘已新值、引擎仍旧值」的分叉。
-    let old_config = state.config_manager.get_config();
-    let mut new_config = old_config.clone();
-    if let Some(v) = volume {
-        new_config.audio.volume = v;
-    }
-    if let Some(m) = muted {
-        new_config.audio.muted = m;
-    }
-    if let Some(s) = speed {
-        new_config.video.speed = s;
-    }
+    let config_manager = state.config_manager.clone();
+    let engine_for_apply = state.wallpaper_engine.clone();
+    let config_for_apply = state.config_manager.clone();
+    let engine_for_rollback = state.wallpaper_engine.clone();
 
-    // 落盘失败直接返回：运行态未动，磁盘/运行态/界面仍一致（均为旧值）。
-    state.config_manager.update_config(new_config)?;
-
-    // 落盘成功后广播运行态。音量/静音/速度是全局配置，统一走广播语义
-    // （与 set_volume/set_mute/set_speed 的 "all" 分支一致）。
-    let apply_result: Result<(), mirrorstar_core::MirrorStarError> = async {
-        let mut engine = state.wallpaper_engine.lock().await;
-        if let Some(v) = volume {
-            engine.broadcast_set_volume_fast(v)?;
-        }
-        if let Some(m) = muted {
-            engine.broadcast_set_mute_fast(m)?;
-        }
-        if let Some(s) = speed {
-            engine.set_speed_for_all(s).await?;
-        }
-        Ok(())
-    }
-    .await;
-
-    if let Err(e) = apply_result {
-        // 回写旧配置；回写本身失败时磁盘与运行态分叉，记 error 日志以便排查，
-        // 但仍返回原运行态错误（调用方据此回滚界面乐观更新）。
-        if let Err(rollback_err) = state.config_manager.update_config(old_config) {
-            tracing::error!(
-                error = %rollback_err,
-                "apply_playback_setting 运行态下发失败后回写旧配置亦失败：磁盘配置可能与运行态不一致"
-            );
-        }
-        return Err(e);
-    }
-    Ok(())
+    apply_config_transaction(
+        &config_manager,
+        "apply_playback_setting",
+        |new_config| {
+            if let Some(v) = volume {
+                new_config.audio.volume = v;
+            }
+            if let Some(m) = muted {
+                new_config.audio.muted = m;
+            }
+            if let Some(s) = speed {
+                new_config.video.speed = s;
+            }
+        },
+        || {
+            let engine = engine_for_apply.clone();
+            let cfg = config_for_apply.clone();
+            async move {
+                // SD-06：同时同步引擎音频种子（volume / muted / speed），使随后新建的
+                // 渲染器（视频缩放重启 / 纯净模式临时覆盖窗等）沿用新值。
+                let applied_config = cfg.get_config();
+                let mut engine = engine.lock().await;
+                engine.set_playback_settings(
+                    applied_config.audio.volume,
+                    applied_config.audio.muted,
+                    applied_config.video.speed,
+                );
+                if let Some(v) = volume {
+                    engine.broadcast_set_volume_fast(v)?;
+                }
+                if let Some(m) = muted {
+                    engine.broadcast_set_mute_fast(m)?;
+                }
+                if let Some(s) = speed {
+                    engine.set_speed_for_all(s)?;
+                }
+                Ok(())
+            }
+        },
+        |old_config| {
+            let engine = engine_for_rollback.clone();
+            let old_volume = old_config.audio.volume;
+            let old_muted = old_config.audio.muted;
+            let old_speed = old_config.video.speed;
+            async move {
+                // SD-06 / SD-16：同步回滚引擎种子与已下发的运行态。
+                let mut engine = engine.lock().await;
+                engine.set_playback_settings(old_volume, old_muted, old_speed);
+                if volume.is_some() {
+                    if let Err(rollback_err) = engine.broadcast_set_volume_fast(old_volume) {
+                        tracing::warn!(error = %rollback_err, "回滚音量运行态失败");
+                    }
+                }
+                if muted.is_some() {
+                    if let Err(rollback_err) = engine.broadcast_set_mute_fast(old_muted) {
+                        tracing::warn!(error = %rollback_err, "回滚静音运行态失败");
+                    }
+                }
+                if speed.is_some() {
+                    if let Err(rollback_err) = engine.set_speed_for_all(old_speed) {
+                        tracing::warn!(error = %rollback_err, "回滚播放速度运行态失败");
+                    }
+                }
+            }
+        },
+    )
+    .await
 }
 
 /// 解析完整 `scaling.modes` 映射（String → ScalingMode），供落盘使用（纯函数）。
@@ -1573,35 +1602,50 @@ pub async fn apply_scaling_mode(
     let parsed_mode = parse_scaling_mode(&mode)?;
     let parsed_modes = parse_scaling_modes_map(&modes)?;
 
-    // 旧映射快照：运行态应用失败时回写。
-    let old_config = state.config_manager.get_config();
-    let mut new_config = old_config.clone();
-    new_config.scaling.modes = parsed_modes;
+    let config_manager = state.config_manager.clone();
+    let engine_for_apply = state.wallpaper_engine.clone();
+    let engine_for_rollback = state.wallpaper_engine.clone();
+    let display_for_apply = display_id.clone();
 
-    // 落盘失败直接返回：运行态未动，无分叉。
-    state.config_manager.update_config(new_config)?;
-
-    let apply_result = {
-        let mut engine = state.wallpaper_engine.lock().await;
-        if display_id.as_deref() == Some("all") || display_id.is_none() {
-            engine.set_scaling_mode_for_all(parsed_mode)
-        } else {
-            // FE-001: 空串回退到第一个活跃壁纸的 display_id
-            let display = resolve_display_id(display_id, &engine);
-            engine.set_scaling_mode(&display, parsed_mode)
-        }
-    };
-
-    if let Err(e) = apply_result {
-        if let Err(rollback_err) = state.config_manager.update_config(old_config) {
-            tracing::error!(
-                error = %rollback_err,
-                "apply_scaling_mode 运行态应用失败后回写旧映射亦失败：磁盘配置可能与运行态不一致"
-            );
-        }
-        return Err(e);
-    }
-    Ok(())
+    apply_config_transaction(
+        &config_manager,
+        "apply_scaling_mode",
+        |new_config| new_config.scaling.modes = parsed_modes,
+        || {
+            let engine = engine_for_apply.clone();
+            let display_id = display_for_apply.clone();
+            async move {
+                if display_id.as_deref() == Some("all") || display_id.is_none() {
+                    // 广播缩放：逐屏共享编排（视频屏锁外重建）+ SD-16 整批回滚。
+                    crate::wallpaper_switch::apply_scaling_mode_for_all(&engine, parsed_mode).await
+                } else {
+                    // FE-001: 空串回退到第一个活跃壁纸的 display_id
+                    let display = {
+                        let eng = engine.lock().await;
+                        resolve_display_id(display_id, &eng)
+                    };
+                    // 视频屏走共享切换编排（旧壁纸占位/失败保持），其余屏核心同步应用。
+                    crate::wallpaper_switch::apply_scaling_mode_to_display(
+                        &engine,
+                        &display,
+                        parsed_mode,
+                    )
+                    .await
+                }
+            }
+        },
+        |old_config| {
+            let engine = engine_for_rollback.clone();
+            let old_modes = old_config.scaling.modes.clone();
+            async move {
+                // SD-16：再按旧配置快照整体恢复引擎记忆（清掉失败调用新增的键并还原
+                // `"all"`），保证命令 Err 后引擎记忆与磁盘 / UI 完全一致。
+                let mut engine = engine.lock().await;
+                engine.restore_scaling_modes(&old_modes);
+            }
+        },
+    )
+    .await
 }
 
 // ── 纯逻辑校验函数（ST-007：提取为独立函数以支持非 #[ignore] 单元测试） ──────
@@ -1734,6 +1778,44 @@ mod tests {
         let targets = resolve_broadcast_targets(vec![], vec![], Some("d2".into()));
         assert_eq!(targets, vec!["d2".to_string()]);
         assert!(resolve_broadcast_targets(vec![], vec![], Some(String::new())).is_empty());
+    }
+
+    #[tokio::test]
+    async fn broadcast_targets_continues_after_failure_and_returns_first_error() {
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_clone = Arc::clone(&seen);
+        let result =
+            broadcast_targets(vec!["d1".into(), "d2".into(), "d3".into()], move |target| {
+                let seen = Arc::clone(&seen_clone);
+                async move {
+                    seen.lock().unwrap().push(target.clone());
+                    if target == "d1" || target == "d3" {
+                        return Err(mirrorstar_core::MirrorStarError::DesktopIntegration(
+                            format!("模拟失败-{target}"),
+                        ));
+                    }
+                    Ok(())
+                }
+            })
+            .await;
+        let err = result.expect_err("应返回首个错误");
+        assert!(
+            err.to_string().contains("模拟失败-d1"),
+            "应返回首个失败目标 d1 的错误: {err}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["d1".to_string(), "d2".to_string(), "d3".to_string()],
+            "单个目标失败不应中断其余目标"
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_targets_returns_ok_when_all_succeed() {
+        let result =
+            broadcast_targets(vec!["d1".into(), "d2".into()], |_target| async { Ok(()) }).await;
+        assert!(result.is_ok());
     }
 
     #[test]
@@ -2268,8 +2350,9 @@ mod tests {
     // ── 第二轮 N1/N2：apply_playback_setting / apply_scaling_mode 参数校验 ─────
     //
     // 命令本体依赖 State<AppState>（含真实 ConfigManager + WallpaperEngine），
-    // 单元测试难以构造，故回滚路径不在此覆盖；可测的纯校验逻辑提取为
-    // validate_playback_setting_args / parse_scaling_modes_map 后在此测试。
+    // 单元测试难以构造；可测的纯校验逻辑提取为 validate_playback_setting_args /
+    // parse_scaling_modes_map，配置事务统一走 apply_config_transaction（下方直测
+    // 落盘 / 成功 / 失败回写与运行态回滚），命令层只做参数解析与闭包装配。
 
     #[test]
     fn n1_validate_playback_setting_args_rejects_all_none() {
@@ -2345,6 +2428,90 @@ mod tests {
         // 空映射视为「清空全部记忆」，合法（UI 不会下发，但壳侧不额外限制）。
         let parsed = parse_scaling_modes_map(&HashMap::new()).expect("空映射应解析成功");
         assert!(parsed.is_empty());
+    }
+
+    // ── Task 1.4：配置事务 helper（落盘 → 运行态 → 失败回写 + 回滚） ──────────
+
+    #[tokio::test]
+    async fn apply_config_transaction_rolls_back_disk_and_runtime_on_failure() {
+        let temp_dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        let cm = mirrorstar_core::ConfigManager::new_in_dir(temp_dir.path().to_path_buf())
+            .expect("创建测试 ConfigManager 失败");
+        let old_volume = cm.get_config().audio.volume;
+        let new_volume = if (old_volume - 0.25).abs() < 1e-6 {
+            0.5
+        } else {
+            0.25
+        };
+        let rollback_seen = std::sync::Arc::new(std::sync::Mutex::new(None::<f32>));
+        let rollback_seen_clone = rollback_seen.clone();
+        let result = apply_config_transaction(
+            &cm,
+            "test_transaction",
+            |cfg| cfg.audio.volume = new_volume,
+            || async {
+                Err::<(), mirrorstar_core::MirrorStarError>(
+                    mirrorstar_core::MirrorStarError::DesktopIntegration(
+                        "模拟运行态应用失败".to_string(),
+                    ),
+                )
+            },
+            move |old_cfg| {
+                let rollback_seen = rollback_seen_clone.clone();
+                let old_volume = old_cfg.audio.volume;
+                async move {
+                    *rollback_seen.lock().unwrap() = Some(old_volume);
+                }
+            },
+        )
+        .await;
+        assert!(result.is_err(), "运行态应用失败应返回原错误");
+        assert!(
+            (cm.get_config().audio.volume - old_volume).abs() < 1e-6,
+            "运行态失败应回写旧配置（磁盘/内存一致）"
+        );
+        assert_eq!(
+            *rollback_seen.lock().unwrap(),
+            Some(old_volume),
+            "回滚闭包应收到旧配置快照的旧值"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_config_transaction_persists_and_skips_rollback_on_success() {
+        let temp_dir = tempfile::TempDir::new().expect("创建临时目录失败");
+        let cm = mirrorstar_core::ConfigManager::new_in_dir(temp_dir.path().to_path_buf())
+            .expect("创建测试 ConfigManager 失败");
+        let old_volume = cm.get_config().audio.volume;
+        let new_volume = if (old_volume - 0.3).abs() < 1e-6 {
+            0.6
+        } else {
+            0.3
+        };
+        let rollback_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rollback_called_clone = rollback_called.clone();
+        let result = apply_config_transaction(
+            &cm,
+            "test_transaction",
+            |cfg| cfg.audio.volume = new_volume,
+            || async { Ok::<(), mirrorstar_core::MirrorStarError>(()) },
+            move |_old_cfg| {
+                let rollback_called = rollback_called_clone.clone();
+                async move {
+                    rollback_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "运行态成功应返回 Ok");
+        assert!(
+            (cm.get_config().audio.volume - new_volume).abs() < 1e-6,
+            "成功路径应保留新配置"
+        );
+        assert!(
+            !rollback_called.load(std::sync::atomic::Ordering::SeqCst),
+            "成功路径不应调用运行态回滚"
+        );
     }
 
     // ── ST-007：Junction Points（IO_REPARSE_TAG_MOUNT_POINT）绕过防护测试 ──────
@@ -2442,45 +2609,6 @@ mod tests {
             err,
             mirrorstar_core::MirrorStarError::InvalidArgument { .. }
         ));
-    }
-
-    // ── ST-005：set_speed 改为同步执行测试 ──────────────────────────────────
-    //
-    // 验证 ST-005 修复：set_speed 命令原为 fire-and-forget 模式，spawn 的
-    // JoinHandle 被 drop 未被 perform_shutdown_blocking 跟踪，退出时可能在
-    // engine 已 shutdown 后访问 engine。修复方案：改为同步执行（与 set_volume
-    // 一致），命令层持锁期间完成 engine.set_speed() 调用。
-
-    /// ST-005: 验证 set_speed 改为同步执行（不再 spawn 后台任务）
-    ///
-    /// `set_speed` 命令原为 fire-and-forget 模式，JoinHandle 被 drop 未被 shutdown 跟踪，
-    /// 可能在 engine shutdown 后访问 engine。修复方案：改为同步执行（与 set_volume 一致）。
-    ///
-    /// 由于 set_speed 是 #[tauri::command] 且依赖 State<AppState>，直接单元测试不可行。
-    /// 改为文档测试：使用 include_str! 读取本文件源码，断言关键修改已注入。
-    #[test]
-    fn st005_set_speed_executes_synchronously() {
-        let source = include_str!("wallpaper.rs");
-        assert!(source.contains("ST-005:"), "set_speed 应含 ST-005 注释标识");
-        assert!(
-            source.contains("engine.set_speed(&display, speed).await"),
-            "set_speed 应同步调用 engine.set_speed(...).await"
-        );
-        // 验证 set_speed 函数体内不再含 spawn 调用
-        // 通过截取 set_speed 函数体片段进行断言
-        let start = source
-            .find("pub async fn set_speed(")
-            .expect("set_speed 函数存在");
-        let end = source[start..].find("\n}\n").expect("set_speed 函数体结束");
-        let set_speed_body = &source[start..start + end];
-        assert!(
-            !set_speed_body.contains("tauri::async_runtime::spawn"),
-            "set_speed 函数体内不应再含 tauri::async_runtime::spawn 调用"
-        );
-        assert!(
-            !set_speed_body.contains("engine_arc"),
-            "set_speed 函数体内不应再含 engine_arc clone"
-        );
     }
 
     // ── remove_wallpaper 路径越界校验测试 ──────────────────────

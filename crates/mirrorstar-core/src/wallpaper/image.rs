@@ -12,7 +12,7 @@ use crate::wallpaper::{RendererState, ScalingMode, WallpaperRenderer, WallpaperS
 use super::gdi_base::{
     create_image_bitmap, create_wallpaper_window, get_initial_window_rect,
     paint_image_with_double_buffer, paint_with_double_buffer, register_window_class_once,
-    try_handle_common_messages, GdiRendererBase,
+    should_forward_scaling_mode, try_handle_common_messages, GdiRendererBase,
 };
 use super::gdi_cache::GdiCache;
 
@@ -123,7 +123,7 @@ pub struct ImageRenderer {
     /// 首帧绘制完成标志（false → 首次 WM_PAINT 后 true）。
     ///
     /// 原子交换（DR-33）阶段 B 由 `poll_first_frame_ready` 读取，确保换槽前新窗首帧
-    /// 已绘制并可见；非原子交换路径（普通 set_wallpaper）不等待该标志，行为不变。
+    /// 已绘制并可见；三阶段回退路径不等待该标志，行为不变。
     first_frame_ready: Arc<AtomicBool>,
 }
 
@@ -300,7 +300,8 @@ impl WallpaperRenderer for ImageRenderer {
 
     fn set_scaling_mode(&mut self, mode: ScalingMode) {
         self.base.set_scaling_mode(mode);
-        if self.base.state() == WallpaperState::Playing {
+        // SD-24：Paused 也要下发 SetScalingMode（壁纸线程的 scaling_mode 只在命令中同步）。
+        if should_forward_scaling_mode(self.base.state()) {
             if let Err(e) = self.send_command(WallpaperCommand::SetScalingMode(mode)) {
                 tracing::error!("缩放模式切换失败: {}", e);
             }

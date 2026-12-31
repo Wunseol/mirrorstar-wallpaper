@@ -241,7 +241,7 @@ flowchart TD
     E --> G[on_config_changed 回调]
     G --> G1[emit config-changed<br/>经 UI 桥转发给 mirrorstar-ui]
     G --> G2[scheduler.wake.notify_waiters<br/>重算 deadline]
-    G --> G3[engine.set_arrangement<br/>+ seed_scaling_modes<br/>+ set_playback_settings]
+    G --> G3[engine.set_arrangement<br/>+ sync_scaling_modes<br/>+ sync_playback_settings]
 
     A2[apply_playback_setting 命令] --> E2[先 update_config 落盘]
     E2 --> H1[broadcast_set_volume_fast]
@@ -255,7 +255,7 @@ flowchart TD
     A3[toggle_auto_start 命令] --> L[tauri-plugin-autostart<br/>启用/禁用自启动]
 ```
 
-> 说明：热重载回调只负责“通知 + 种入”，不会主动重建现有渲染器；音量/静音/速度的**运行态即时下发**走 `apply_playback_setting`（先落盘、再广播、失败回写）。历史文档中 `VolumeControl::set_process_volume` / 注册表手写自启动项等表述为旧实现口径，当前分别以 `broadcast_set_volume_fast` 与 `tauri-plugin-autostart` 为准。
+> 说明：热重载回调在同步引擎后仅对有差异的运行态做**原位下发**（`sync_scaling_modes` 对生效模式变化的活跃显示器 `set_scaling_mode`；`sync_playback_settings` 仅广播变化的音量/静音/速度），不会重建未变化的渲染器；面板操作仍优先走 `apply_playback_setting` / `apply_scaling_mode` 原子命令（先落盘、再广播、失败回写配置与运行态）。历史文档中 `VolumeControl::set_process_volume` / 注册表手写自启动项等表述为旧实现口径，当前分别以 `broadcast_set_volume_fast` 与 `tauri-plugin-autostart` 为准。
 
 ***
 
@@ -276,7 +276,7 @@ MirrorStar 采用三类跨进程通信通道（两套命名管道 + 一套 stdio
 | **全屏检测通知** | SetWinEventHook 回调 + 500ms QUNS 轻量探针 → `PauseReason` 位图 |
 | **配置变更通知** | notify crate（500ms 防抖）→ `on_config_changed` → emit + `scheduler.wake` |
 | **暂停/恢复控制** | PauseSender 快速通道（短暂持 engine 锁定位 sender，mpsc 直投渲染线程） |
-| **子进程异常退出** | 退出监听（`spawn_proc_exit_monitor`）同步共享状态与渲染器 `state()`/`hwnd()` 为终止态并通知引擎；`liveness_watchdog` 下一轮经 `heal_terminated_renderer` 重建（60s 冷却） |
+| **子进程异常退出** | 退出监听（`spawn_proc_exit_monitor`）同步共享状态与渲染器 `state()`/`hwnd()` 为终止态并通知引擎；`liveness_watchdog` 下一轮经 `heal_terminated_renderer` 重建（退避冷却 60s→5min→15min） |
 | **视频停滞自愈** | `platform/liveness_watchdog` 周期采样 `time-pos`，停滞时调用 `heal_stalled_renderer` 分级自愈（terminate → 重建） |
 | **UI 事件转发** | 壳侧 `FORWARDED_EVENTS`（15 个，含 `units-changed`）经 `ui_process::bridge` 转 `ui_proto` Event |
 
@@ -288,7 +288,7 @@ MirrorStar 采用三类跨进程通信通道（两套命名管道 + 一套 stdio
 
 3. **PauseSender 快速通道**：短暂持 engine 锁定位 sender 后，经 mpsc 直接投递暂停/恢复/音量命令，避免高优先级操作等待渲染器处理/IPC 往返，降低响应延迟。
 
-4. **崩溃恢复与自愈**：mpv / wp-proc 子进程异常退出由退出监听（`spawn_proc_exit_monitor`）同步渲染器状态为 `Terminated`（`hwnd()` 返回 `None`）并通知引擎；liveness watchdog 下一轮（≤5s）识别 `Terminated` 渲染器并经 `heal_terminated_renderer` 重建（与停滞自愈共用 60s 冷却及暂停/纯模式/换槽/退出跳过条件）；视频播放停滞由 liveness watchdog 周期检测后分级自愈（`heal_stalled_renderer` 重建渲染器）。主进程崩溃时，UI / mpv / wp-proc 子进程由 Windows Job Object 随父进程回收，无需独立看门狗进程。
+4. **崩溃恢复与自愈**：mpv / wp-proc 子进程异常退出由退出监听（`spawn_proc_exit_monitor`）同步渲染器状态为 `Terminated`（`hwnd()` 返回 `None`）并通知引擎；liveness watchdog 下一轮（≤5s）识别 `Terminated` 渲染器并经 `heal_terminated_renderer` 重建（与停滞自愈共用退避冷却 60s→5min→15min 及暂停/纯模式/换槽/退出跳过条件）；视频播放停滞由 liveness watchdog 周期检测后分级自愈（`heal_stalled_renderer` 重建渲染器）。主进程崩溃时，UI / mpv / wp-proc 子进程由 Windows Job Object 随父进程回收，无需独立看门狗进程。
 
 ***
 
@@ -327,15 +327,11 @@ MirrorStar 采用三类跨进程通信通道（两套命名管道 + 一套 stdio
 
 ### 4.3 AppConfig 结构（实测自 settings.rs）
 
-`AppConfig`（`mirrorstar-core/src/config/settings.rs`）为**顶层 `arrangement` + 7 个配置段**：`general` / `audio` / `pause` / `video` / `gif` / `rotation` / `scaling`。
+`AppConfig`（`mirrorstar-core/src/config/settings.rs`）为**顶层 `arrangement` + 6 个配置段**：`audio` / `pause` / `video` / `gif` / `rotation` / `scaling`（SD-41 已移除从未读取的死字段 `[general]`；旧配置中的 `[general]` 表反序列化时忽略）。
 
 ```toml
 # config.toml（示例，含默认值）
 arrangement = "per_monitor"      # 顶层布局：per_monitor | all_same | span
-
-[general]
-auto_start = false          # 开机自启
-minimize_to_tray = true     # 关闭窗口最小化到托盘
 
 [audio]
 volume = 0.8                # 全局音量 (0.0~1.0)
@@ -373,7 +369,7 @@ all = "fill"                # display_id → 缩放模式；"all" 为兜底
 - `AudioConfig.volume`：clamp 到 `[0.0, 1.0]`（NaN / 越界回退 0.8）
 - `VideoConfig.speed`：`0.25 ~ 4.0`（共享 `mpv_protocol::SPEED_MIN/SPEED_MAX`），非法回退 1.0
 - `GifConfig.balanced_keep_frames`：`≥ 1` 且 ≤ `MAX_BALANCED_KEEP_FRAMES`（1000）
-- `GifConfig.max_memory_mb`：`[10, 500]`
+- `GifConfig.max_memory_mb`：`[10, 500]`（`update_config` 命令层同区间硬校验并返回 `InvalidConfig`，SD-44）
 - `RotationConfig.interval_minutes`：clamp 到 `[1, 1440]` 分钟（默认 30；下限 1 分钟 = 60s，防短间隔反复 spawn/kill 视频进程）
 
 > `AppConfig.arrangement` / `pause.fullscreen_action` / `scaling.modes` 的未知枚举值采用宽松反序列化：逐项回退默认（`per_monitor` / `terminate` / `fill`）并 warn，不使整份配置失败。
@@ -381,10 +377,10 @@ all = "fill"                # display_id → 缩放模式；"all" 为兜底
 ### 4.5 热重载与持久化
 
 - `ConfigManager` 管理 `config.toml` 与 `wallpapers.toml` 的读写（`mirrorstar-core/src/config/manager.rs`）
-- 使用 `notify::RecommendedWatcher` 监控，**500ms 防抖**（hot_reload.rs）
-- **落盘防抖**与监控防抖分离：`CONFIG_SAVE_DEBOUNCE_MS = 300ms`（`maybe_save_config`）+ 周期性保存线程 + 退出 `flush()` 兜底；`config` 与 `library` 使用独立的 `fs2` 文件锁（`config.lock` / `wallpapers.lock`）串行化写入
+- 使用 `notify::RecommendedWatcher` 监控，**500ms 防抖**（hot_reload.rs）；**防抖 / 内部保存（2s）窗口内到达的事件不再丢弃**——置 pending 由 `hot_reload_wait` 计算剩余等待并在窗口结束后补做一次热重载（SD-37）；补跑时若加载内容与内存完全一致（`AppConfig` / `WallpaperLibrary` `PartialEq`）则跳过替换与回调，避免自保存回波产生多余 seed / UI 刷新 / 采样器失效
+- **落盘防抖**与监控防抖分离：`CONFIG_SAVE_DEBOUNCE_MS = 300ms`（`maybe_save_config`）+ 周期性保存线程 + 退出 `flush()` 兜底；`config` 与 `library` 使用独立的 `fs2` 文件锁（`config.lock` / `wallpapers.lock`）串行化写入；`ConfigManager::update_config` 落盘失败时**回滚内存配置**（仅当内存仍为本次写入值），保证命令返回 `Err` 时 `get_config` / 引擎同步与磁盘一致（SD-38）
 - 配置加载失败（损坏/缺失）：记录 warn 并回退到默认配置，**保证应用可启动**；构造时的加载错误暂存 `pending_config_errors`，待 Tauri setup 后作为 `config-load-error` 事件通知
-- 热重载成功后的实际副作用：emit `config-changed` → `scheduler.wake.notify_waiters()` → 引擎 `set_arrangement` / `seed_scaling_modes` / `set_playback_settings`（音量/静音/速度）
+- 热重载成功后的实际副作用：emit `config-changed` → 引擎 `set_arrangement` / `sync_scaling_modes` / `set_gif_memory_strategy` / `sync_playback_settings`（音量/静音/速度，仅广播变化字段）/ 画质 / HDR → `scheduler.wake`（SD-20 起为缓冲通道不丢失；全部 seed 完成后才唤醒，SD-23）
 
 ***
 

@@ -22,8 +22,15 @@
 //! 子进程异常退出（mpv / wp-proc 崩溃或被外部结束）后渲染器 `state()` 为 `Terminated`
 //! （SD-07）：它不再出现在探针快照中（`probe_playing_videos` 只收 `Playing`），也不会
 //! 触发停滞判定。故在取锁后的同一轮直接按 [`WallpaperEngine::terminated_renderer_ids`]
-//! 识别并 `heal_terminated_renderer` 重建；与停滞自愈共用 60s 冷却、暂停位图 / 纯模式 /
+//! 识别并 `heal_terminated_renderer` 重建；与停滞自愈共用退避冷却、暂停位图 / 纯模式 /
 //! 换槽 / 退出中跳过条件（全屏终止等有意终止因暂停位图非空而跳过）。
+//!
+//! # 自愈退避（资源保护）
+//!
+//! 单显示器自愈冷却按连续次数指数退避（[`HEAL_BACKOFF_LADDER`]：60s → 5min → 15min）：
+//! 一次尝试后（无论成败）都要等冷却期满才允许下一次；重建成功但未跨过稳定窗口
+//! （[`HEAL_STABLE_WINDOW`]）就再次 `Terminated` 视为崩溃循环，继续沿用阶梯而不清零。
+//! 持续故障下避免每 60s 冷启动一次子进程（mpv / wp-proc）造成长期资源风暴。
 //!
 //! # 判据与"确认采样"（消除周期混叠误报）
 //!
@@ -90,14 +97,40 @@ const LIVENESS_WATCH_INTERVAL: Duration = Duration::from_secs(5);
 /// 偶然成立）。1.3s 与 5s 互不整除，对任意整除 5s 的循环时长该区间上必然出现相位差，可证伪混叠。
 const CONFIRM_INTERVAL: Duration = Duration::from_millis(1300);
 
-/// 单显示器自愈冷却时间：冷却期内再次判定停滞只记日志、不重复自愈，避免重启风暴。
-const HEAL_COOLDOWN: Duration = Duration::from_secs(60);
+/// 连续自愈冷却阶梯：第 1 次尝试后冷却 60s，第 2 次后 5min，第 3 次起 15min。
+///
+/// 仅「同一显示器反复触发自愈且未能稳定恢复」时逐级升级——重建持续失败（如源文件
+/// 丢失 / WebView2 异常）或重建后很快再次崩溃时，若仍按 60s 无条件重试，会演变为
+/// 长期资源风暴（每 60s 冷启动一次子进程 + WebView2 磁盘缓存）。退避上限 15min
+/// 保证单次偶发失败仍能较快自愈，同时让持续性故障的长期资源占用可控。
+const HEAL_BACKOFF_LADDER: [Duration; 3] = [
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+    Duration::from_secs(900),
+];
 
-/// 各显示器上次自愈时间戳（display_id → Instant）。
+/// 成功自愈后持续存活超过该窗口才视为「稳定」，清零退避计数。
+///
+/// 若重建成功但很快再次 `Terminated`（崩溃循环），不清零计数，继续沿用退避阶梯；
+/// 只有跨过稳定窗口仍存活，才把下一次偶发故障重新视作首次自愈（60s 冷却）。
+const HEAL_STABLE_WINDOW: Duration = Duration::from_secs(300);
+
+/// 单显示器自愈退避状态（冷却判定与连续触发计数）。
+#[derive(Clone, Copy, Debug, Default)]
+struct HealState {
+    /// 上次自愈尝试时间（失败也记录，用于冷却 / 退避）
+    last_attempt: Option<Instant>,
+    /// 上次自愈成功时间（用于判定是否已稳定）
+    last_success: Option<Instant>,
+    /// 连续自愈次数（自上次稳定后累计），用于选取退避阶梯档位
+    streak: u32,
+}
+
+/// 各显示器自愈退避状态（display_id → HealState）。
 ///
 /// 用 `LazyLock` 包裹（`HashMap::new()` 非 const fn，无法直接初始化 static）；
 /// 访问仅发生在 `spawn_blocking` 闭包内、持锁极短，无跨 `.await` 持锁问题。
-static LAST_HEAL_TS: LazyLock<Mutex<HashMap<String, Instant>>> =
+static HEAL_STATES: LazyLock<Mutex<HashMap<String, HealState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// 启动视频壁纸卡帧常驻看护任务。
@@ -203,32 +236,39 @@ fn watch_once(
             return None;
         }
         // SD-07：子进程异常退出（state()==Terminated）属确定死亡，直接重建（无需二次
-        // 确认）；失败同样进入冷却，避免每 5s 重启风暴。有意终止（全屏等）由上方暂停
-        // 位图跳过；换槽 / 纯模式 / 退出中由上方守卫跳过。
+        // 确认）；失败同样计入退避冷却，避免每 5s / 每 60s 重启风暴。有意终止（全屏等）
+        // 由上方暂停位图跳过；换槽 / 纯模式 / 退出中由上方守卫跳过。
         if !crate::state::SHUTDOWN_DONE.load(Ordering::Acquire) {
             let dead_ids = guard.terminated_renderer_ids();
-            if !dead_ids.is_empty() {
-                let now = Instant::now();
-                for display_id in dead_ids {
-                    if !heal_allowed(last_heal(&display_id), now, HEAL_COOLDOWN) {
-                        tracing::warn!(
-                            display_id,
-                            "存活看护：渲染器处于 Terminated，但处于自愈冷却期内，跳过自愈"
-                        );
-                        continue;
-                    }
-                    record_heal(&display_id, now);
-                    match guard.heal_terminated_renderer(&display_id) {
-                        Ok(()) => tracing::info!(
+            let now = Instant::now();
+            // 稳定复位：已成功重建且本轮不再 Terminated 的显示器，存活跨过稳定窗口
+            // 后清零退避计数（让下一次偶发故障重新按首次 60s 冷却处理）。
+            // 必须在 dead_ids 为空（健康状态）时也执行，否则成功恢复后计数永不清零。
+            note_alive_displays(&dead_ids, now);
+            for display_id in &dead_ids {
+                let state = load_heal_state(display_id);
+                if !heal_allowed(&state, now) {
+                    tracing::warn!(
+                        display_id,
+                        streak = state.streak,
+                        "存活看护：渲染器处于 Terminated，但处于自愈退避冷却期内，跳过自愈"
+                    );
+                    continue;
+                }
+                mark_heal_attempt(display_id, now);
+                match guard.heal_terminated_renderer(display_id) {
+                    Ok(()) => {
+                        mark_heal_success(display_id, now);
+                        tracing::info!(
                             display_id,
                             "存活看护：渲染器异常退出（Terminated），已重建恢复"
-                        ),
-                        Err(e) => tracing::warn!(
-                            display_id,
-                            error = %e,
-                            "存活看护：Terminated 渲染器重建失败（仅记录，不阻断）"
-                        ),
+                        );
                     }
+                    Err(e) => tracing::warn!(
+                        display_id,
+                        error = %e,
+                        "存活看护：Terminated 渲染器重建失败（仅记录，不阻断）"
+                    ),
                 }
             }
         }
@@ -284,19 +324,22 @@ fn watch_once(
     // 逐屏独立自愈（单屏失败不影响其它屏）
     let now = Instant::now();
     for (display_id, prev_time_pos, curr_time_pos) in confirmed {
-        // 冷却期内命中停滞：只记 warn，不重复自愈
-        if !heal_allowed(last_heal(&display_id), now, HEAL_COOLDOWN) {
+        // 退避冷却期内命中停滞：只记 warn，不重复自愈
+        let state = load_heal_state(&display_id);
+        if !heal_allowed(&state, now) {
             tracing::warn!(
                 display_id,
                 prev_time_pos,
                 curr_time_pos,
-                "存活看护：检测到视频壁纸停滞，但处于自愈冷却期内，跳过自愈"
+                streak = state.streak,
+                "存活看护：检测到视频壁纸停滞，但处于自愈退避冷却期内，跳过自愈"
             );
             continue;
         }
-        // 自愈打点由 heal_stalled_renderer 内部负责，此处不重复
+        // 尝试前先记录（成败均计入退避，失败不再每轮/每 60s 重试）
+        mark_heal_attempt(&display_id, now);
         match guard.heal_stalled_renderer(&display_id, prev_time_pos, curr_time_pos, "watchdog") {
-            Ok(()) => record_heal(&display_id, now),
+            Ok(()) => mark_heal_success(&display_id, now),
             Err(e) => {
                 tracing::warn!(display_id, error = %e, "存活看护：自愈失败（仅记录，不阻断）")
             }
@@ -368,41 +411,110 @@ pub(crate) fn confirmed_stalls(
         .collect()
 }
 
+/// 连续自愈 `streak` 次后的冷却时长（纯函数，便于单测）。
+///
+/// 退避阶梯：1 次 → 60s，2 次 → 5min，3 次及以上 → 15min（上限）。
+fn heal_cooldown(streak: u32) -> Duration {
+    let idx = streak.saturating_sub(1) as usize;
+    HEAL_BACKOFF_LADDER[idx.min(HEAL_BACKOFF_LADDER.len() - 1)]
+}
+
 /// 自愈是否被允许（纯函数，便于单测）。
 ///
-/// - 无历史（`last == None`）⇒ 允许；
-/// - 距离上次自愈已满 `cooldown` ⇒ 允许；
+/// - 无尝试历史（`last_attempt == None`）⇒ 允许；
+/// - 距上次尝试已满按连续次数计算的退避冷却 ⇒ 允许；
 /// - 仍在冷却期内 ⇒ 拒绝（只记日志，避免重启风暴）。
 ///
-/// `Instant` 为进程内单调时钟，`now` 通常不早于 `last`；若出现异常（`checked_duration_since`
-/// 返回 `None`）按"允许"处理，避免因时钟异常永久禁用自愈。
-fn heal_allowed(last: Option<Instant>, now: Instant, cooldown: Duration) -> bool {
-    match last.and_then(|t| now.checked_duration_since(t)) {
-        Some(elapsed) => elapsed >= cooldown,
+/// `Instant` 为进程内单调时钟，`now` 通常不早于 `last_attempt`；若出现异常
+/// （`checked_duration_since` 返回 `None`）按"允许"处理，避免因时钟异常永久禁用自愈。
+fn heal_allowed(state: &HealState, now: Instant) -> bool {
+    match state
+        .last_attempt
+        .and_then(|t| now.checked_duration_since(t))
+    {
+        Some(elapsed) => elapsed >= heal_cooldown(state.streak),
         None => true,
     }
 }
 
-/// 读取指定显示器的上次自愈时间戳（无记录返回 `None`）。
+/// 记录一次自愈尝试：推进冷却起点并把连续计数 +1（无论成败）。
+///
+/// 计数只增不减，直到 [`note_alive`] 在成功自愈后跨过稳定窗口时清零——这样
+/// 「重建成功但很快又崩溃」的崩溃循环也会沿阶梯退避，而不是每 60s 重启一辈子。
+fn note_attempt(state: &mut HealState, now: Instant) {
+    state.streak = state.streak.saturating_add(1);
+    state.last_attempt = Some(now);
+}
+
+/// 记录一次自愈成功（用于后续稳定判定）。
+fn note_success(state: &mut HealState, now: Instant) {
+    state.last_success = Some(now);
+}
+
+/// 观测到显示器存活（本轮未 `Terminated`）：成功自愈后存活满 `stable_window`
+/// 即视为稳定并清零连续计数，下一次偶发故障重新按首次 60s 冷却处理。
+fn note_alive(state: &mut HealState, now: Instant, stable_window: Duration) {
+    if state.streak == 0 {
+        return;
+    }
+    let stable = match state
+        .last_success
+        .and_then(|t| now.checked_duration_since(t))
+    {
+        Some(elapsed) => elapsed >= stable_window,
+        None => false,
+    };
+    if stable {
+        state.streak = 0;
+    }
+}
+
+/// 读取指定显示器的自愈状态（无记录返回默认值 = 从未尝试）。
 ///
 /// 锁中毒时沿用仓库既有约定 `unwrap_or_else(|e| e.into_inner())` 取回内部数据：
 /// 若降级为"无历史"，`heal_allowed` 会永远视为允许，导致冷却失效、可能自愈风暴。
-fn last_heal(display_id: &str) -> Option<Instant> {
-    LAST_HEAL_TS
+fn load_heal_state(display_id: &str) -> HealState {
+    HEAL_STATES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(display_id)
         .copied()
+        .unwrap_or_default()
 }
 
-/// 记录指定显示器本次自愈时间戳（供冷却判定）。
-///
-/// 与 [`last_heal`] 一致：锁中毒时仍写入真实时间戳，避免冷却判定因丢失历史而失效。
-fn record_heal(display_id: &str, at: Instant) {
-    LAST_HEAL_TS
+/// 写回指定显示器的自愈状态（供后续轮的冷却 / 退避判定）。
+fn store_heal_state(display_id: &str, state: HealState) {
+    HEAL_STATES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(display_id.to_string(), at);
+        .insert(display_id.to_string(), state);
+}
+
+/// 记录一次自愈尝试（推进冷却起点并累加连续计数），写回状态表。
+fn mark_heal_attempt(display_id: &str, now: Instant) {
+    let mut state = load_heal_state(display_id);
+    note_attempt(&mut state, now);
+    store_heal_state(display_id, state);
+}
+
+/// 记录一次自愈成功（写入稳定判定起点），写回状态表。
+fn mark_heal_success(display_id: &str, now: Instant) {
+    let mut state = load_heal_state(display_id);
+    note_success(&mut state, now);
+    store_heal_state(display_id, state);
+}
+
+/// 对本轮未处于 `Terminated` 的有历史显示器做稳定复位判定。
+///
+/// `dead_ids` 为本轮仍 `Terminated` 的显示器集合；不在其中的已跟踪显示器视为存活，
+/// 满足稳定窗口即清零退避计数。
+fn note_alive_displays(dead_ids: &[String], now: Instant) {
+    let mut map = HEAL_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    for (display_id, state) in map.iter_mut() {
+        if !dead_ids.iter().any(|id| id == display_id) {
+            note_alive(state, now, HEAL_STABLE_WINDOW);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -426,30 +538,64 @@ mod tests {
             .collect()
     }
 
-    // ── 冷却纯函数 ────────────────────────────────────────────────────────────
+    // ── 退避冷却纯函数 ────────────────────────────────────────────────────────
 
     #[test]
-    fn heal_allowed_respects_history_and_cooldown() {
+    fn heal_allowed_respects_history_and_backoff_ladder() {
         let now = Instant::now();
+        let fresh = HealState::default();
         // 无历史 → 允许
-        assert!(heal_allowed(None, now, HEAL_COOLDOWN));
-        // 冷却期内（30s < 60s）→ 拒绝
+        assert!(heal_allowed(&fresh, now));
+
+        // 第 1 次尝试后：60s 冷却
+        let mut s = fresh;
+        note_attempt(&mut s, now);
+        assert_eq!(s.streak, 1);
+        assert!(!heal_allowed(&s, now + Duration::from_secs(30)));
+        assert!(!heal_allowed(&s, now + Duration::from_secs(59)));
+        assert!(heal_allowed(&s, now + Duration::from_secs(60)));
+        assert!(heal_allowed(&s, now + Duration::from_secs(120)));
+
+        // 第 2 次尝试后：5min 冷却（不能再按 60s 重试）
+        note_attempt(&mut s, now + Duration::from_secs(60));
+        assert_eq!(s.streak, 2);
+        let t2 = now + Duration::from_secs(60);
+        assert!(!heal_allowed(&s, t2 + Duration::from_secs(299)));
+        assert!(heal_allowed(&s, t2 + Duration::from_secs(300)));
+
+        // 第 3 次及以后：15min 封顶
+        note_attempt(&mut s, t2 + Duration::from_secs(300));
+        assert_eq!(s.streak, 3);
+        let t3 = t2 + Duration::from_secs(300);
+        assert!(!heal_allowed(&s, t3 + Duration::from_secs(899)));
+        assert!(heal_allowed(&s, t3 + Duration::from_secs(900)));
+        note_attempt(&mut s, t3 + Duration::from_secs(900));
+        assert_eq!(s.streak, 4);
+        let t4 = t3 + Duration::from_secs(900);
+        assert!(!heal_allowed(&s, t4 + Duration::from_secs(600)));
+        assert!(heal_allowed(&s, t4 + Duration::from_secs(900)));
+    }
+
+    #[test]
+    fn heal_backoff_resets_only_after_stable_alive_window() {
+        let now = Instant::now();
+        let mut s = HealState::default();
+        note_attempt(&mut s, now);
+        note_success(&mut s, now);
+
+        // 重建成功但很快再次崩溃（未满稳定窗口）：计数保留 → 仍按下一次退避阶梯
+        note_alive(&mut s, now + Duration::from_secs(60), HEAL_STABLE_WINDOW);
+        assert_eq!(s.streak, 1);
+
+        // 成功重建后持续存活满稳定窗口：清零 → 下次偶发故障回到首次 60s 冷却
+        note_alive(&mut s, now + HEAL_STABLE_WINDOW, HEAL_STABLE_WINDOW);
+        assert_eq!(s.streak, 0);
+        // 清零后首轮即允许，且后续尝试重新从 60s 起算
+        assert!(heal_allowed(&s, now + HEAL_STABLE_WINDOW));
+        note_attempt(&mut s, now + HEAL_STABLE_WINDOW);
         assert!(!heal_allowed(
-            Some(now),
-            now + Duration::from_secs(30),
-            HEAL_COOLDOWN
-        ));
-        // 冷却结束（恰好 60s）→ 允许
-        assert!(heal_allowed(
-            Some(now),
-            now + Duration::from_secs(60),
-            HEAL_COOLDOWN
-        ));
-        // 远超冷却（120s）→ 允许
-        assert!(heal_allowed(
-            Some(now),
-            now + Duration::from_secs(120),
-            HEAL_COOLDOWN
+            &s,
+            now + HEAL_STABLE_WINDOW + Duration::from_secs(30)
         ));
     }
 

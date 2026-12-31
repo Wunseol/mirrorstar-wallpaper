@@ -22,6 +22,41 @@ use super::manager::WallpaperEngine;
 // 所有访问，无并发风险。若未来需要脱离 engine 锁访问（如并行查询），需先将
 // `pause_senders` 字段升级为 `RwLock<HashMap<...>>` 或类似并发容器。
 
+/// 遍历目标显示器执行 `op`：单个失败记录 warn 并继续，最终返回成功项与首个错误。
+///
+/// 供 `display_id = "all"` 广播（快速路径 / 速度 / 按路径关闭）复用，统一
+/// 「尽力而为 + 首错」语义；`display_ids` 由调用方预先生成（保留其排序），
+/// `op` 可按显示器返回任意结果，失败项不进入成功列表。
+pub(super) fn collect_per_display<T>(
+    display_ids: Vec<String>,
+    warn_message: &'static str,
+    mut op: impl FnMut(&str) -> Result<T, MirrorStarError>,
+) -> (Vec<(String, T)>, Option<MirrorStarError>) {
+    let mut successes = Vec::new();
+    let mut first_err: Option<MirrorStarError> = None;
+    for id in display_ids {
+        match op(&id) {
+            Ok(value) => successes.push((id, value)),
+            Err(e) => {
+                tracing::warn!(display_id = %id, error = %e, "{}", warn_message);
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    (successes, first_err)
+}
+
+/// 获取全局暂停原因位图锁；锁中毒时转为结构化 `LockPoisoned` 错误。
+fn lock_pause_reasons(
+    mutex: &std::sync::Mutex<PauseReason>,
+) -> Result<std::sync::MutexGuard<'_, PauseReason>, MirrorStarError> {
+    mutex
+        .lock()
+        .map_err(|e| MirrorStarError::LockPoisoned(format!("pause_reasons: {}", e)))
+}
+
 impl WallpaperEngine {
     /// 暂停指定显示器的壁纸（通过快速路径）
     ///
@@ -39,6 +74,9 @@ impl WallpaperEngine {
     pub fn pause_wallpaper_fast(&self, display_id: &str) -> Result<bool, MirrorStarError> {
         if let Some(sender) = self.pause_senders.get(display_id) {
             sender.send(PauseCommand::Pause)?;
+            // SD-31：记录单屏手动暂停。轮换换槽 / legacy 重注册（apply_pause_reasons_to）
+            // 与全局恢复（resume_all_fast）据此保持该屏暂停，不被覆盖为播放。
+            self.mark_manual_paused(display_id);
             Ok(true)
         } else {
             tracing::warn!(
@@ -51,26 +89,45 @@ impl WallpaperEngine {
 
     /// 恢复指定显示器的壁纸（通过快速路径）
     ///
-    /// 返回 `Ok(true)` 表示存在 PauseSender 且已发送 Resume 命令；返回 `Ok(false)`
-    /// 表示无对应 sender（原生壁纸或未设置壁纸），操作被忽略。
+    /// 返回 `Ok(true)` 表示存在 PauseSender 且已恢复（或已走待重建路径）；
+    /// 返回 `Ok(false)` 表示无对应 sender（原生壁纸或未设置壁纸），操作被忽略。
     ///
     /// v5.0 I-PERF-010: 与 `pause_wallpaper_fast` 对称，返回 bool 复用查找结果。
     ///
+    /// # SD-14：暂停期间切换 HDR 直通
+    ///
+    /// 该屏若存在 `pending_hdr_rebuild` 标记（暂停态切换 HDR 直通），直接发 Resume
+    /// 只会让 mpv 以旧启动参数继续播放；改为 `rebuild_renderer`（terminate → play →
+    /// reembed）用新参数重启。重建失败时标记保留（由下次恢复重试）。
+    ///
     /// # v41-W-004 契约
     ///
-    /// 调用方必须持有 `WallpaperEngine` 锁（`&self` 借用已保证）。`pause_senders.get`
-    /// 在锁内执行，与并发的 `insert`/`remove` 串行化。
-    pub fn resume_wallpaper_fast(&self, display_id: &str) -> Result<bool, MirrorStarError> {
-        if let Some(sender) = self.pause_senders.get(display_id) {
-            sender.send(PauseCommand::Resume)?;
-            Ok(true)
-        } else {
+    /// 调用方必须持有 `WallpaperEngine` 锁（`&mut self` 借用已保证串行）。`pause_senders`
+    /// 访问在锁内执行，与并发的 `insert`/`remove` 串行化。
+    pub fn resume_wallpaper_fast(&mut self, display_id: &str) -> Result<bool, MirrorStarError> {
+        if !self.pause_senders.contains_key(display_id) {
             tracing::warn!(
                 display_id,
                 "resume_wallpaper_fast: 无对应 pause_sender，操作被忽略"
             );
-            Ok(false)
+            return Ok(false);
         }
+        // SD-31：用户显式恢复该屏 → 解除手动暂停标记。
+        self.clear_manual_paused(display_id);
+        // 全局暂停原因仍活跃（全屏 / 电池 / 托盘）时不下发 Resume，保持全局暂停
+        // 语义；手动标记已解除，待全局原因清除后由 resume_all_fast 统一恢复。
+        if !self.pause_reasons_snapshot().is_empty() {
+            return Ok(true);
+        }
+        // SD-14：暂停期间切过 HDR 直通的视频渲染器须重建才能应用新 mpv 启动参数。
+        if self.pending_hdr_rebuild.contains(display_id) {
+            self.rebuild_renderer(display_id, "HDR 直通切换后重启视频壁纸失败")?;
+            return Ok(true);
+        }
+        if let Some(sender) = self.pause_senders.get(display_id) {
+            sender.send(PauseCommand::Resume)?;
+        }
+        Ok(true)
     }
 
     /// 设置指定显示器的壁纸音量（通过快速路径）
@@ -144,10 +201,13 @@ impl WallpaperEngine {
 
     // ── `display_id = "all"` 广播（对全部活跃显示器逐个生效）────────────────────
     //
+    // 统一的「单个失败记录 warn、继续处理其余显示器、最终返回首错」模板见
+    // [`collect_per_display`]；各广播方法只保留聚合方式差异。
+    //
     // 命令层在 `display_id == Some("all")` 时调用以下方法。目标集合取
     // `active_display_ids()`（`wallpaper_mode` 为权威：WorkerW 与 Native 均记录）。
-    // 失败语义与 `WallpaperEngine::set_scaling_mode_for_all` 一致——单个显示器失败
-    // 仅记录 warn 并继续处理其余显示器，最终返回首错；无活跃显示器时为 no-op 返回 Ok。
+    // 失败语义与壳层共享编排的缩放广播一致——单个显示器失败仅记录 warn 并继续
+    // 处理其余显示器，最终返回首错；无活跃显示器时为 no-op 返回 Ok。
 
     /// 遍历全部活跃显示器执行 `op`；返回「`Ok(false)` 而被忽略」的显示器 id 列表。
     ///
@@ -157,28 +217,18 @@ impl WallpaperEngine {
         &self,
         mut op: impl FnMut(&str) -> Result<bool, MirrorStarError>,
     ) -> Result<Vec<String>, MirrorStarError> {
-        let mut ignored = Vec::new();
-        let mut first_err: Option<MirrorStarError> = None;
-        for id in self.active_display_ids() {
-            match op(&id) {
-                Ok(true) => {}
-                Ok(false) => ignored.push(id),
-                Err(e) => {
-                    tracing::warn!(
-                        display_id = %id,
-                        error = %e,
-                        "广播快速路径命令对单个显示器失败，继续处理其余显示器"
-                    );
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
+        let (successes, first_err) = collect_per_display(
+            self.active_display_ids(),
+            "广播快速路径命令对单个显示器失败，继续处理其余显示器",
+            |id| op(id),
+        );
+        if let Some(e) = first_err {
+            return Err(e);
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(ignored),
-        }
+        Ok(successes
+            .into_iter()
+            .filter_map(|(id, accepted)| (!accepted).then_some(id))
+            .collect())
     }
 
     /// 广播暂停到全部活跃显示器（`display_id = "all"`）。
@@ -191,25 +241,38 @@ impl WallpaperEngine {
     /// 广播恢复到全部活跃显示器（`display_id = "all"`）。
     ///
     /// 返回「无 pause_sender 而被忽略」的显示器 id 列表。
-    pub fn broadcast_resume_fast(&self) -> Result<Vec<String>, MirrorStarError> {
-        self.broadcast_ignored_fast(|id| self.resume_wallpaper_fast(id))
+    ///
+    /// SD-31：广播恢复覆盖全部显示器，先清空单屏手动暂停集合（含已无 sender 的残留项），
+    /// 再逐个下发 Resume（全局暂停位图仍非空时各屏保持暂停态）。
+    ///
+    /// SD-14：逐屏恢复复用 `resume_wallpaper_fast`（含待重建 HDR 的视频重建逻辑），
+    /// 因此为 `&mut self`；单个显示器失败仅记录 warn 并继续，最终返回首错。
+    pub fn broadcast_resume_fast(&mut self) -> Result<Vec<String>, MirrorStarError> {
+        self.manual_paused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let (successes, first_err) = collect_per_display(
+            self.active_display_ids(),
+            "广播恢复对单个显示器失败，继续处理其余显示器",
+            |id| self.resume_wallpaper_fast(id),
+        );
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(successes
+            .into_iter()
+            .filter_map(|(id, accepted)| (!accepted).then_some(id))
+            .collect())
     }
 
     /// 广播音量到全部活跃显示器（`display_id = "all"`）。
     pub fn broadcast_set_volume_fast(&self, volume: f32) -> Result<(), MirrorStarError> {
-        let mut first_err: Option<MirrorStarError> = None;
-        for id in self.active_display_ids() {
-            if let Err(e) = self.set_volume_fast(&id, volume) {
-                tracing::warn!(
-                    display_id = %id,
-                    error = %e,
-                    "广播音量对单个显示器失败，继续处理其余显示器"
-                );
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
+        let (_, first_err) = collect_per_display(
+            self.active_display_ids(),
+            "广播音量对单个显示器失败，继续处理其余显示器",
+            |id| self.set_volume_fast(id, volume),
+        );
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -221,32 +284,15 @@ impl WallpaperEngine {
     /// 返回首个可读的新静音状态（`Some`）；全部无 pause_sender 时返回 `Ok(None)`
     /// （与单显示器 `toggle_mute_fast` 的 `None` 语义一致）。
     pub fn broadcast_toggle_mute_fast(&self) -> Result<Option<bool>, MirrorStarError> {
-        let mut result: Option<bool> = None;
-        let mut first_err: Option<MirrorStarError> = None;
-        for id in self.active_display_ids() {
-            match self.toggle_mute_fast(&id) {
-                Ok(Some(muted)) => {
-                    if result.is_none() {
-                        result = Some(muted);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        display_id = %id,
-                        error = %e,
-                        "广播静音切换对单个显示器失败，继续处理其余显示器"
-                    );
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
+        let (successes, first_err) = collect_per_display(
+            self.active_display_ids(),
+            "广播静音切换对单个显示器失败，继续处理其余显示器",
+            |id| self.toggle_mute_fast(id),
+        );
+        if let Some(e) = first_err {
+            return Err(e);
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(result),
-        }
+        Ok(successes.into_iter().find_map(|(_, muted)| muted))
     }
 
     /// 广播「显式静音目标值」到全部活跃显示器（`display_id = "all"`）。
@@ -255,19 +301,11 @@ impl WallpaperEngine {
     /// `muted`，不依赖各自的当前状态。无活跃显示器时返回 `Ok(muted)`（全局配置
     /// 仍然有效，供下次创建渲染器时注入）。
     pub fn broadcast_set_mute_fast(&self, muted: bool) -> Result<bool, MirrorStarError> {
-        let mut first_err: Option<MirrorStarError> = None;
-        for id in self.active_display_ids() {
-            if let Err(e) = self.set_mute_fast(&id, muted) {
-                tracing::warn!(
-                    display_id = %id,
-                    error = %e,
-                    "广播静音设置对单个显示器失败，继续处理其余显示器"
-                );
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
+        let (_, first_err) = collect_per_display(
+            self.active_display_ids(),
+            "广播静音设置对单个显示器失败，继续处理其余显示器",
+            |id| self.set_mute_fast(id, muted),
+        );
         match first_err {
             Some(e) => Err(e),
             None => Ok(muted),
@@ -309,10 +347,7 @@ impl WallpaperEngine {
     /// 在锁内执行，遍历期间并发的 `insert`/`remove` 会被 Rust 借用检查阻止
     /// （`&self` 共享借用排斥 `&mut self`）。
     pub fn pause_all_fast(&self, reason: PauseReason) -> Result<Vec<String>, MirrorStarError> {
-        let mut reasons = self
-            .pause_reasons
-            .lock()
-            .map_err(|e| MirrorStarError::LockPoisoned(format!("pause_reasons: {}", e)))?;
+        let mut reasons = lock_pause_reasons(&self.pause_reasons)?;
         let was_paused = !reasons.is_empty();
         // W06: 在释放锁前设置 bit，关闭 TOCTOU 窗口
         *reasons |= reason;
@@ -366,16 +401,21 @@ impl WallpaperEngine {
     /// 调用 `play()` 完整重启（视频渲染器会在 after_embed 时从保存进度续播），
     /// 其余渲染器发送 `Resume` 命令恢复。
     ///
+    /// # 暂停期间窗口失效（SD-27）/ 单屏手动暂停（SD-31）
+    ///
+    /// - SD-27：暂停期间 Explorer 重启 / 桌面层销毁会连带销毁壁纸窗口（`hwnd` 失效、
+    ///   GDI 线程已退出，Resume 无法送达）。对窗口失效或 Resume 发送失败的显示器按
+    ///   桌面层自愈同一链路重建渲染器（`rebuild_renderer`），不再只记失败等 300s 兜底。
+    /// - SD-31：单屏手动暂停（`manual_paused`）的显示器不随全局恢复下发 Resume；
+    ///   若其渲染器被全屏终止或窗口失效而重建，重建成功后补发 Pause 保持暂停态。
+    ///
     /// # v41-W-004 契约
     ///
     /// 调用方必须持有 `WallpaperEngine` 锁（`&mut self` 借用已保证）。
     /// `pause_senders.keys().cloned()` 在锁内先克隆出 key 列表，再逐渲染器分发，
     /// 避免遍历 `wallpapers`/`pause_senders` 时的借用冲突。
     pub fn resume_all_fast(&mut self, reason: PauseReason) -> Result<Vec<String>, MirrorStarError> {
-        let mut reasons = self
-            .pause_reasons
-            .lock()
-            .map_err(|e| MirrorStarError::LockPoisoned(format!("pause_reasons: {}", e)))?;
+        let mut reasons = lock_pause_reasons(&self.pause_reasons)?;
         let was_paused = reasons.contains(reason);
         if was_paused {
             *reasons &= !reason;
@@ -398,8 +438,12 @@ impl WallpaperEngine {
         //
         // 先 clone key 列表（避免 &self.wallpapers 与 &mut self.wallpapers 借用冲突）
         let display_ids: Vec<String> = self.pause_senders.keys().cloned().collect();
+        // SD-31：单屏手动暂停快照——全局恢复（全屏 / 电池 / 托盘）不得把用户手动
+        // 暂停的显示器恢复为播放态。
+        let manual_paused = self.manual_paused_snapshot();
         let mut failed: Vec<String> = Vec::new();
         for display_id in display_ids {
+            let manually_paused = manual_paused.contains(&display_id);
             // 全屏终止的渲染器（Terminated）需 play() 完整重启
             let terminated = self
                 .wallpapers
@@ -414,24 +458,73 @@ impl WallpaperEngine {
                 // 该分支逻辑已抽取为 `WallpaperEngine::revive_terminated`（纯净壁纸
                 // 模式 `enter_pure_mode` 复用同一实现，见 D3），此处仅聚合失败列表；
                 // 失败日志由 `revive_terminated` 内部按原文案记录（**不修改暂停位图**）。
-                if self.revive_terminated(&display_id).is_err() {
+                // SD-31：该屏处于用户手动暂停 → 复活后补发 Pause 保持暂停态。
+                let recovered = if self.revive_terminated(&display_id).is_ok() {
+                    !manually_paused || self.re_pause_display(&display_id)
+                } else {
+                    false
+                };
+                if !recovered {
                     failed.push(display_id);
                 }
-            } else if let Some(sender) = self.pause_senders.get(&display_id) {
-                if let Err(e) = sender.send(PauseCommand::Resume) {
-                    tracing::error!(display_id, error = %e, "恢复壁纸失败");
+                continue;
+            }
+            if self.renderer_window_dead(&display_id) {
+                // SD-27：暂停期间 Explorer 重启 / Win+Tab 抬起桌面会连带销毁壁纸窗口
+                // （GDI 线程已退出，Resume 无法送达）。按桌面层自愈同一链路重建渲染器，
+                // 避免退出全屏后壁纸消失、等 300s 兜底 tick 才恢复。
+                let recovered = if self
+                    .rebuild_renderer(&display_id, "暂停期间壁纸窗口失效，恢复时重建壁纸失败")
+                    .is_ok()
+                {
+                    // SD-31：该屏处于用户手动暂停 → 重建后补发 Pause 保持暂停态。
+                    !manually_paused || self.re_pause_display(&display_id)
+                } else {
+                    false
+                };
+                if !recovered {
                     failed.push(display_id);
                 }
+                continue;
+            }
+            if manually_paused {
+                // SD-31：用户手动暂停的显示器保持暂停，不随全局恢复播放。
+                continue;
+            }
+            if self.pending_hdr_rebuild.contains(&display_id) {
+                // SD-14：暂停期间切换过 HDR 直通的视频渲染器须重建才能应用新 mpv
+                // 启动参数（直接 Resume 仍用旧参数播放）；重建成功能清掉待重建标记。
+                let recovered = self
+                    .rebuild_renderer(&display_id, "HDR 直通切换后重启视频壁纸失败")
+                    .is_ok();
+                if !recovered {
+                    failed.push(display_id);
+                }
+                continue;
+            }
+            let resume_result = self
+                .pause_senders
+                .get(&display_id)
+                .map(|sender| sender.send(PauseCommand::Resume));
+            if let Some(Err(e)) = resume_result {
+                tracing::error!(display_id, error = %e, "恢复壁纸失败");
+                // SD-27：Resume 送不到说明 pause 线程已退出（窗口销毁 / 线程异常）。
+                // 存在渲染器时按桌面层自愈同一链路重建；不存在渲染器只能计入失败。
+                if self.wallpapers.contains_key(&display_id)
+                    && self
+                        .rebuild_renderer(&display_id, "恢复时暂停线程已退出，重建壁纸失败")
+                        .is_ok()
+                {
+                    continue;
+                }
+                failed.push(display_id);
             }
         }
         // 仅当 was_paused=true 时才需要 re-set bit（恢复已知的 pause 状态语义）。
         // was_paused=false 时 bit 本就未设，发送失败不改变 bit 状态——bit 状态
         // 与"是否曾经 pause"无关，仅与"reasons 是否被显式 pause 设置"有关。
         if was_paused && !failed.is_empty() {
-            let mut reasons = self
-                .pause_reasons
-                .lock()
-                .map_err(|e| MirrorStarError::LockPoisoned(format!("pause_reasons: {}", e)))?;
+            let mut reasons = lock_pause_reasons(&self.pause_reasons)?;
             *reasons |= reason;
         }
         Ok(failed)
@@ -460,10 +553,7 @@ impl WallpaperEngine {
         reason: PauseReason,
     ) -> Result<Vec<String>, MirrorStarError> {
         // 锁内设置 reason 位（与 pause_all_fast 的 W06 TOCTOU 修复一致）
-        let mut reasons = self
-            .pause_reasons
-            .lock()
-            .map_err(|e| MirrorStarError::LockPoisoned(format!("pause_reasons: {}", e)))?;
+        let mut reasons = lock_pause_reasons(&self.pause_reasons)?;
         *reasons |= reason;
         drop(reasons);
 
@@ -508,7 +598,9 @@ mod tests {
     use crate::audio::volume::VolumeControl;
     use crate::desktop::DesktopIntegrator;
     use crate::wallpaper::create_pause_channel;
+    use crate::wallpaper::PauseSender;
     use crate::wallpaper::WallpaperRenderer;
+    use crate::wallpaper::{WallpaperSource, WallpaperType};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::HWND;
@@ -561,7 +653,7 @@ mod tests {
     #[ignore = "需 Windows 真机 COM/音频环境"]
     #[test]
     fn test_pause_wallpaper_fast_no_sender() {
-        let engine = match create_test_engine() {
+        let mut engine = match create_test_engine() {
             Some(e) => e,
             None => panic!("COM/音频环境不可用：测试辅助返回 None（此测试标记为 #[ignore]，应仅在 Windows 真机环境通过 --ignored 运行）"),
         };
@@ -880,7 +972,7 @@ mod tests {
     #[test]
     fn broadcast_fast_methods_no_active_displays_are_noop() {
         // 无活跃显示器：暂停/恢复广播返回空忽略列表，音量 no-op，静音返回 None。
-        let engine = create_test_engine_no_com();
+        let mut engine = create_test_engine_no_com();
         assert!(engine.broadcast_pause_fast().unwrap().is_empty());
         assert!(engine.broadcast_resume_fast().unwrap().is_empty());
         assert!(engine.broadcast_set_volume_fast(0.3).is_ok());
@@ -1592,5 +1684,221 @@ mod tests {
                 .contains(PauseReason::FULLSCREEN),
             "reembed 失败后 FULLSCREEN bit 应被重新设置"
         );
+    }
+
+    // ── SD-31：单屏手动暂停语义 ──────────────────────────────────────────────
+
+    /// 可注入受控 PauseSender 的测试渲染器（测试持有 receiver 以验证命令下发）。
+    struct InjectableSenderRenderer {
+        sender: Option<PauseSender>,
+        state: WallpaperState,
+    }
+
+    impl InjectableSenderRenderer {
+        fn new(sender: PauseSender, state: WallpaperState) -> Self {
+            Self {
+                sender: Some(sender),
+                state,
+            }
+        }
+    }
+
+    impl WallpaperRenderer for InjectableSenderRenderer {
+        fn play(&mut self) -> Result<(), crate::MirrorStarError> {
+            self.state = WallpaperState::Playing;
+            Ok(())
+        }
+        fn pause(&mut self) -> Result<(), crate::MirrorStarError> {
+            self.state = WallpaperState::Paused;
+            Ok(())
+        }
+        fn resume(&mut self) -> Result<(), crate::MirrorStarError> {
+            self.state = WallpaperState::Playing;
+            Ok(())
+        }
+        fn set_position(
+            &mut self,
+            _x: i32,
+            _y: i32,
+            _w: i32,
+            _h: i32,
+        ) -> Result<(), crate::MirrorStarError> {
+            Ok(())
+        }
+        fn terminate(&mut self) -> Result<(), crate::MirrorStarError> {
+            self.state = WallpaperState::Terminated;
+            Ok(())
+        }
+        fn hwnd(&self) -> Option<HWND> {
+            None
+        }
+        fn state(&self) -> WallpaperState {
+            self.state
+        }
+        fn create_pause_sender(&mut self, _display_id: &str) -> Option<PauseSender> {
+            self.sender.take()
+        }
+    }
+
+    #[test]
+    fn sd31_manual_pause_survives_global_resume_and_clears_on_explicit_resume() {
+        let mut engine = create_test_engine_no_com();
+        let (sender0, mut rx0, _sh0) = create_pause_channel();
+        let (sender1, mut rx1, _sh1) = create_pause_channel();
+        engine
+            .pause_senders
+            .insert("monitor_0".to_string(), sender0);
+        engine
+            .pause_senders
+            .insert("monitor_1".to_string(), sender1);
+
+        // UI 暂停 monitor_0 → 收到 Pause 并记录手动暂停
+        assert!(engine.pause_wallpaper_fast("monitor_0").unwrap());
+        assert!(matches!(rx0.try_recv(), Ok(PauseCommand::Pause)));
+        assert!(engine.is_manually_paused("monitor_0"));
+        assert!(!engine.is_manually_paused("monitor_1"));
+
+        // 全屏暂停 / 恢复：恢复时仅非手动暂停的 monitor_1 收到 Resume
+        assert!(engine
+            .pause_all_fast(PauseReason::FULLSCREEN)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(rx0.try_recv(), Ok(PauseCommand::Pause)));
+        assert!(matches!(rx1.try_recv(), Ok(PauseCommand::Pause)));
+        assert!(engine
+            .resume_all_fast(PauseReason::FULLSCREEN)
+            .unwrap()
+            .is_empty());
+        assert!(
+            rx0.try_recv().is_err(),
+            "SD-31：手动暂停的 monitor_0 不应被全局恢复下发 Resume"
+        );
+        assert!(matches!(rx1.try_recv(), Ok(PauseCommand::Resume)));
+        assert!(engine.is_manually_paused("monitor_0"));
+
+        // 用户显式恢复 → 解除手动暂停并下发 Resume
+        assert!(engine.resume_wallpaper_fast("monitor_0").unwrap());
+        assert!(matches!(rx0.try_recv(), Ok(PauseCommand::Resume)));
+        assert!(!engine.is_manually_paused("monitor_0"));
+    }
+
+    #[test]
+    fn sd31_new_renderer_on_manually_paused_display_is_re_paused() {
+        // 轮换换槽 / legacy 重注册：位图为空但该屏手动暂停 → 新渲染器补发 Pause
+        let mut engine = create_test_engine_no_com();
+        let (old_sender, _old_rx, _old_sh) = create_pause_channel();
+        engine
+            .pause_senders
+            .insert("monitor_0".to_string(), old_sender);
+        assert!(engine.pause_wallpaper_fast("monitor_0").unwrap());
+        assert!(engine.is_manually_paused("monitor_0"));
+
+        let (new_sender, mut new_rx, _new_sh) = create_pause_channel();
+        let source = WallpaperSource::File("/test/rotated.png".to_string());
+        engine
+            .embed_and_register_renderer(
+                Box::new(InjectableSenderRenderer::new(
+                    new_sender,
+                    WallpaperState::Playing,
+                )),
+                "monitor_0",
+                &source,
+                WallpaperType::Image,
+            )
+            .unwrap();
+        assert!(
+            matches!(new_rx.try_recv(), Ok(PauseCommand::Pause)),
+            "SD-31：手动暂停屏的新渲染器应收到 Pause（apply_pause_reasons_to）"
+        );
+    }
+
+    #[test]
+    fn sd31_resume_wallpaper_respects_active_global_pause_reason() {
+        // 全局暂停原因仍活跃时，UI 恢复只清手动标记，不得下发 Resume 破坏全局暂停
+        let mut engine = create_test_engine_no_com();
+        let (sender, mut rx, _sh) = create_pause_channel();
+        engine.pause_senders.insert("monitor_0".to_string(), sender);
+        assert!(engine
+            .pause_all_fast(PauseReason::FULLSCREEN)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(rx.try_recv(), Ok(PauseCommand::Pause)));
+
+        assert!(engine.resume_wallpaper_fast("monitor_0").unwrap());
+        assert!(
+            rx.try_recv().is_err(),
+            "全局暂停位图非空时 resume_wallpaper_fast 不应下发 Resume"
+        );
+
+        // 位图清空后（resume_all_fast）正常恢复
+        assert!(engine
+            .resume_all_fast(PauseReason::FULLSCREEN)
+            .unwrap()
+            .is_empty());
+        assert!(matches!(rx.try_recv(), Ok(PauseCommand::Resume)));
+    }
+
+    #[test]
+    fn sd31_terminated_display_revives_then_stays_paused_when_manual() {
+        // 手动暂停的显示器在全屏终止后恢复：复活渲染器但补发 Pause 保持暂停态
+        let mut engine = create_test_engine_no_com();
+        let (sender, mut rx, _sh) = create_pause_channel();
+        engine.wallpapers.insert(
+            "monitor_0".to_string(),
+            Box::new(InjectableSenderRenderer::new(
+                sender,
+                WallpaperState::Terminated,
+            )),
+        );
+        let (old_sender, _old_rx, _old_sh) = create_pause_channel();
+        engine
+            .pause_senders
+            .insert("monitor_0".to_string(), old_sender);
+        engine.mark_manual_paused("monitor_0");
+        *engine.pause_reasons.lock().unwrap() |= PauseReason::FULLSCREEN;
+
+        let failed = engine.resume_all_fast(PauseReason::FULLSCREEN).unwrap();
+        assert!(failed.is_empty(), "复活 + 补暂停应无失败: {:?}", failed);
+        assert!(engine.is_manually_paused("monitor_0"));
+        assert!(
+            matches!(rx.try_recv(), Ok(PauseCommand::Pause)),
+            "手动暂停屏复活后应收到 Pause 保持暂停态"
+        );
+    }
+
+    // ── SD-27：暂停期间窗口失效，恢复时重建 ─────────────────────────────────
+
+    #[test]
+    fn sd27_resume_rebuilds_dead_window_when_paused() {
+        // 全屏暂停期间 Explorer 重启 → 退出全屏 resume_all_fast 发现 hwnd 失效：
+        // 按桌面层自愈链路重建（terminate → play → reembed），不再只发无效 Resume。
+        let mut engine = create_test_engine_no_com();
+        let renderer = MockRenderer::new();
+        let after_embed_calls = renderer.after_embed_calls.clone();
+        engine
+            .wallpapers
+            .insert("monitor_0".to_string(), Box::new(renderer));
+        let (sender, mut rx, _sh) = create_pause_channel();
+        engine.pause_senders.insert("monitor_0".to_string(), sender);
+        *engine.pause_reasons.lock().unwrap() |= PauseReason::FULLSCREEN;
+
+        let failed = engine.resume_all_fast(PauseReason::FULLSCREEN).unwrap();
+        assert!(
+            failed.is_empty(),
+            "窗口失效重建应成功，实际 failed: {:?}",
+            failed
+        );
+        assert!(rx.try_recv().is_err(), "失效窗口应走重建而非发送 Resume");
+        assert_eq!(
+            after_embed_calls.load(Ordering::SeqCst),
+            1,
+            "重建路径应经 reembed 调用 after_embed"
+        );
+        assert_eq!(
+            engine.wallpapers.get("monitor_0").unwrap().state(),
+            WallpaperState::Playing,
+            "重建后的渲染器应处于 Playing"
+        );
+        assert!(engine.pause_reasons_snapshot().is_empty());
     }
 }

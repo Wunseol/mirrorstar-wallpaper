@@ -74,13 +74,25 @@ use std::sync::atomic::Ordering;
 /// - 从电池切换到交流时恢复所有壁纸
 ///
 /// 仅在配置 `pause.pause_on_battery` 启用时生效。
+///
+/// 回调上下文（explorer 消息循环）入口：执行一次评估；因引擎锁忙 / 原子交换守卫 /
+/// 纯模式守卫被跳过时不阻塞消息循环，等待下一次电源事件重试。
 pub(crate) fn handle_power_status_change() {
+    let _ = evaluate_power_status();
+}
+
+/// 单次电源状态评估。
+///
+/// 返回 `true` 表示本次因**瞬时原因**（`try_pause_all_fast` / `try_resume_all_fast`
+/// 返回 `None`：引擎锁忙 / 原子交换守卫 / 纯模式守卫）被跳过，状态机未推进，调用方
+/// 可稍后重试；`false` 表示已完成（含无需处置 / 部分失败已记录）。
+fn evaluate_power_status() -> bool {
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
     // 检查配置是否启用电池供电暂停
     let config = match SHARED_CONFIG.get() {
         Some(c) => c,
-        None => return,
+        None => return false,
     };
     let config = config.get_config();
     if !config.pause.pause_on_battery {
@@ -88,16 +100,11 @@ pub(crate) fn handle_power_status_change() {
         if POWER_WAS_ON_BATTERY.load(Ordering::SeqCst) {
             tracing::info!("电池供电暂停已禁用，恢复壁纸");
             // C-008 修复：仅当 resume_all_fast 全部成功时才更新 POWER_WAS_ON_BATTERY
-            // T-001 修复：engine 锁改用 try_lock，锁忙时跳过本次电源事件
-            // （handle_power_status_change 运行于 explorer_monitor_wndproc 回调上下文，
-            // blocking_lock 会阻塞 explorer 消息循环，延迟 TaskbarCreated 处理；
-            // WM_POWERBROADCAST 会重复触发，可容忍偶发跳过）
-            //
-            // ST-001 + ST-004：通过 try_resume_all_fast 统一处理 SHARED_ENGINE 未设置
-            // 与 try_lock 失败两种情况——均返回 None，调用方据此 return，不更新状态。
+            // ST-001 + ST-004：try_resume_all_fast 统一处理 SHARED_ENGINE 未设置 /
+            // 守卫命中 / try_lock 失败（均返回 None）——返回 true 交由调用方重试。
             let failed = match try_resume_all_fast(PauseReason::BATTERY) {
                 Some(f) => f,
-                None => return, // SHARED_ENGINE 未设置或锁忙，不更新状态
+                None => return true,
             };
             if failed.is_empty() {
                 POWER_WAS_ON_BATTERY.store(false, Ordering::SeqCst);
@@ -109,7 +116,7 @@ pub(crate) fn handle_power_status_change() {
                 );
             }
         }
-        return;
+        return false;
     }
 
     // 获取系统电源状态
@@ -120,7 +127,7 @@ pub(crate) fn handle_power_status_change() {
         // 导致 GetSystemPowerStatus 失败（罕见，通常仅出现在驱动异常或极端系统状态）
         // 时排查困难。WM_POWERBROADCAST 会重复触发，此处记 warn 后跳过本次处理。
         tracing::warn!(error = ?e, "GetSystemPowerStatus 失败，跳过本次电源事件");
-        return;
+        return false;
     }
 
     // ACLineStatus: 0 = 电池供电, 1 = 交流供电, 255 = 未知
@@ -134,7 +141,7 @@ pub(crate) fn handle_power_status_change() {
                 ac_line_status = status.ACLineStatus,
                 "未知电源状态，保持当前电源策略"
             );
-            return; // 跳过本次处理，不触发暂停/恢复
+            return false; // 跳过本次处理，不触发暂停/恢复
         }
     };
     let was_on_battery = POWER_WAS_ON_BATTERY.load(Ordering::SeqCst);
@@ -143,10 +150,9 @@ pub(crate) fn handle_power_status_change() {
         // 从交流切换到电池 → 暂停
         tracing::info!("检测到电池供电，暂停壁纸");
         // C-008 修复：仅当 pause_all_fast 全部成功时才更新 POWER_WAS_ON_BATTERY
-        // ST-001 + ST-004：try_pause_all_fast 返回 None 时 return，不更新状态
         let failed = match try_pause_all_fast(PauseReason::BATTERY) {
             Some(f) => f,
-            None => return,
+            None => return true,
         };
         if failed.is_empty() {
             POWER_WAS_ON_BATTERY.store(true, Ordering::SeqCst);
@@ -161,10 +167,9 @@ pub(crate) fn handle_power_status_change() {
         // 从电池切换到交流 → 恢复
         tracing::info!("恢复交流供电，恢复壁纸");
         // C-008 修复：仅当 resume_all_fast 全部成功时才更新 POWER_WAS_ON_BATTERY
-        // ST-001 + ST-004：try_resume_all_fast 返回 None 时 return，不更新状态
         let failed = match try_resume_all_fast(PauseReason::BATTERY) {
             Some(f) => f,
-            None => return,
+            None => return true,
         };
         if failed.is_empty() {
             POWER_WAS_ON_BATTERY.store(false, Ordering::SeqCst);
@@ -176,17 +181,38 @@ pub(crate) fn handle_power_status_change() {
             );
         }
     }
+    false
 }
 
-/// 纯净壁纸模式退出后补跑一次电源状态判定
+/// 非回调上下文（应用启动 / 纯净模式退出 / 配置开关变更）主动补评估电源状态。
 ///
-/// 模式运行期间 `try_pause_all_fast` / `try_resume_all_fast` 被 state.rs 首部守卫跳过
-/// （见 D5），`POWER_WAS_ON_BATTERY` 等状态可能滞后于真实电源状态。本入口在模式退出后
-/// 复用 `handle_power_status_change` 的既有逻辑补跑一次，纠正状态漂移（按
-/// `pause.pause_on_battery` 配置执行应有的处置）。
+/// 模式运行期间 / 原子交换 / 引擎锁忙时 `try_pause_all_fast` / `try_resume_all_fast`
+/// 返回 `None` 跳过；这些入口没有周期 watchdog，若只调用一次，电池暂停或恢复可能
+/// 永久错过。故做有限次重试（间隔 400ms），覆盖启动期 `apply_boot` 与原子交换的短暂
+/// 锁占用；耗尽后仅记 warn，由后续电源事件 / 模式退出 / 配置变更兜底。
 pub(crate) fn reevaluate_now() {
-    tracing::info!("纯净壁纸模式退出后补跑一次电源状态判定");
-    handle_power_status_change();
+    use std::time::Duration;
+    const MAX_ATTEMPTS: u32 = 8;
+    const RETRY_INTERVAL: Duration = Duration::from_millis(400);
+
+    if mirrorstar_core::pure_mode::is_active() {
+        tracing::info!("纯净壁纸模式运行中，跳过电源状态补评估（模式退出后会再次触发）");
+        return;
+    }
+    tracing::info!("补跑一次电源状态判定（启动 / 纯模式退出 / 配置开关变更）");
+    for attempt in 1..=MAX_ATTEMPTS {
+        if !evaluate_power_status() {
+            return;
+        }
+        if attempt < MAX_ATTEMPTS {
+            tracing::info!(attempt, "电源状态判定因引擎锁忙/原子交换跳过，稍后重试");
+            std::thread::sleep(RETRY_INTERVAL);
+        }
+    }
+    tracing::warn!(
+        attempts = MAX_ATTEMPTS,
+        "电源状态补评估连续被跳过，等待下次电源事件或纯模式退出重试"
+    );
 }
 
 /// 解析 Win32 SYSTEM_POWER_STATUS.ACLineStatus 字段（T-015 修复）

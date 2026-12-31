@@ -92,7 +92,7 @@
 
 | 存放 | 类型 | 含义 |
 |---|---|---|
-| `WallpaperEngine::pure_mode` | `Option<PureModeState>` | 是否处于模式的**权威状态**。`PureModeState { lifted: Vec<(String, HWND)>, arrangement: Arrangement }`：`lifted` 为本次摘出并置顶的（显示器ID, 窗口句柄），退出时逐个交 `DesktopIntegrator::reattach_after_pure_mode` 按 `arrangement` 嵌回；`arrangement` 为进入时刻的排列快照（模式内用户不可改配置，避免用退出时刻的排列错误重排） |
+| `WallpaperEngine::pure_mode` | `Option<PureModeState>` | 是否处于模式的**权威状态**。`PureModeState { lifted: Vec<(String, HWND)>, arrangement: Arrangement, paused_videos: Vec<String> }`：`lifted` 为本次摘出并置顶的（显示器ID, 窗口句柄），退出时逐个交 `DesktopIntegrator::reattach_after_pure_mode` 按 `arrangement` 嵌回；`arrangement` 为进入时刻的排列快照（模式内用户不可改配置，避免用退出时刻的排列错误重排）；`paused_videos` 为进入时因"覆盖窗已接管呈现"而被本模式暂停的原视频显示器，退出 / 回滚时按「暂停位图为空且非 `Terminated`」补发 Resume |
 | `WallpaperEngine::pure_mode_temp` | `Vec<(String, Box<dyn WallpaperRenderer>)>` | **两类**临时呈现渲染器：**Native 静态图片**与 **Video 视频**（架构 D1 的"临时顶层覆盖渲染器"，见下"四类呈现路径"）。**绝不**注册进 `wallpapers` / `pause_senders` / `wallpaper_sources` / `wallpaper_mode` 等权威状态映射，也不写入 `lifted`（它们无需回嵌，只需 `terminate()`：视频覆盖窗销毁后原窗口即原样显露） |
 
 > 注：`PureModeState` 因含 `HWND` 而 `unsafe impl Send`（句柄为不透明整数令牌、不指向 Rust 拥有的内存，且所有访问经 `Arc<tokio::sync::Mutex<WallpaperEngine>>` 串行化）。
@@ -103,9 +103,9 @@
 
 | 壁纸类型 | 进入动作 |
 |---|---|
-| **视频**（`WallpaperType::Video`，**架构 D1**） | **不搬动原窗口**（不 `detach_for_pure_mode`）：新建**临时顶层覆盖渲染器**——`construct_renderer(...)`（内部 `VideoRenderer::new` + `play()`；配置快照复用无副作用的 `renderer_config()`）→ `make_borderless(hwnd)`（失败仅 `warn`）+ `remove_from_taskbar(hwnd)`（与 `embed_wallpaper` Step 1 同源）→ `VideoRenderer::disable_auto_window_resize()`（IPC best-effort，早于 `lift_window_to_rect` / `loadfile`）→ `crate::pure_mode::lift_window_to_rect` 置顶全屏（1920×1080、无边框）→ `after_embed()` 从头 `loadfile`；登记进 `pure_mode_temp`，原窗口留在 WorkerW 全程继续播放。若原窗口已被终止（`hwnd().is_none()`）先 `revive_terminated` 重建后再覆盖。任一步失败即 best-effort `terminate()` 该临时渲染器并放弃本显示器覆盖（`error!`），**不回滚整个进入流程** |
+| **视频**（`WallpaperType::Video`，**架构 D1**） | **不搬动原窗口**（不 `detach_for_pure_mode`）：新建**临时顶层覆盖渲染器**——`construct_renderer(...)`（内部 `VideoRenderer::new` + `play()`；配置快照复用无副作用的 `renderer_config()`）→ `make_borderless(hwnd)`（失败仅 `warn`）+ `remove_from_taskbar(hwnd)`（与 `embed_wallpaper` Step 1 同源）→ `VideoRenderer::disable_auto_window_resize()`（IPC best-effort，早于 `lift_window_to_rect` / `loadfile`）→ `crate::pure_mode::lift_window_to_rect` 置顶全屏（1920×1080、无边框）→ `after_embed()` 从头 `loadfile`；登记进 `pure_mode_temp`。**覆盖窗成功接管呈现后暂停原视频窗口**（`pause_original_video_for_pure_mode`：仅共享态为 `Playing` 时经 `PauseSender` 发 `Pause` 并计入 `paused_videos`；Span 下由首个全虚拟屏覆盖窗接管的其余视频屏同样暂停其原窗口）——原窗口仍在 WorkerW 保持原位但不再解码/出声，消除 2N / N+1 双实例解码与双路音频；退出（先终止全部覆盖窗）与进入回滚时经 `resume_pure_mode_paused_videos` 恢复（暂停位图为空且非 `Terminated` 才补发 `Resume`）。若原窗口已被终止（`hwnd().is_none()`）先 `revive_terminated` 重建后再覆盖。任一步失败即 best-effort `terminate()` 该临时渲染器并放弃本显示器覆盖（`error!`），**不回滚整个进入流程** |
 | 网页 / GIF / 非原生格式图片（`hwnd().is_some()`） | 直接 `detach_for_pure_mode` 摘出 + 置顶，**不重载、不重启子进程**，画面继续播放 |
-| 同上但 `hwnd().is_none()`（被全屏终止 / 子进程崩溃） | 先 `revive_terminated(display_id)` 重建（`play()` + `reembed_and_register_renderer`，**不触碰** `pause_reasons` 位图），成功后再摘出置顶 |
+| 同上但 `hwnd().is_none()`（被全屏终止 / 子进程崩溃） | 暂停位图为空时先 `revive_terminated(display_id)` 重建（`play()` + `reembed_and_register_renderer`，**不触碰** `pause_reasons` 位图），成功后再摘出置顶；**暂停位图非空时跳过复活与呈现**（SD-30：退出后全屏调和同级别恒 `NoOp` 不会补处置，故模式内不得绕过暂停语义） |
 | Native 静态图片（`WallpaperMode::Native`，根本没有窗口） | 由 `enter_pure_mode_temp_windows` 构造临时 `ImageRenderer::new(path, scaling_mode_for(display_id))` + `play()`（**不**走 `construct_renderer`，避免其 `ensure_desktop_ready` 对 WorkerW 的重试依赖与副作用）后经 `lift_window_to_rect` 置顶 |
 
 临时窗口的覆盖范围（D8）：`arrangement == Span` 时创建 **1 个**跨虚拟屏窗口（矩形取 `pure_mode::virtual_screen_rect()`）；否则逐屏为"**有 Native 记录**且**没有 WorkerW 壁纸窗口**"的显示器各建一个；两者皆无的显示器保持桌面原样（不覆盖）。
@@ -214,6 +214,9 @@
 - **禁止**在渲染器仍存活时直接 `play()`：`VideoRenderer::play()` 无条件 spawn 新 mpv 进程 / 窗口，会产生第二个 mpv。故必须先 `terminate()` 再重建。
 - **不触碰 `pause_reasons` 位图**：自愈只重建渲染器，暂停语义由调用方保证。
 - 日志携带 `display_id` / `prev_time_pos` / `curr_time_pos` / `source`，便于区分触发来源（`pure-mode-exit` / `watchdog`）。
+- **暂停期间窗口失效的恢复（SD-27）**：暂停位图非空期间 `heal_desktop_layer` 跳过 `Dead` 重建（保持暂停语义）；暂停解除时 `resume_all_fast` 对 `hwnd` 失效（`renderer_window_dead`，与 `Dead` 同口径）或 `Resume` 发送失败的显示器按同一 `rebuild_renderer` 链路重建，恢复全屏暂停期间 Explorer 重启后消失的 GDI 壁纸。
+- **单屏手动暂停（SD-31）**：`WallpaperEngine::manual_paused`（`Mutex<HashSet<String>>`）与全局 `pause_reasons` 位图正交：`pause_wallpaper_fast` 记录、`resume_wallpaper_fast` 解除（全局位图非空时不下发 Resume）；`apply_pause_reasons_to` 对该集合内新注册渲染器补发 Pause（轮换换槽 / legacy 重注册保持暂停）；`resume_all_fast` 跳过手动暂停屏，其被终止 / 失效而 `revive_terminated` / `rebuild_renderer` 重建后补发 Pause；`heal_desktop_layer` 重建后同样补发；`close_wallpaper_by_path` 与 `cleanup_internal` 清理标记。
+- **暂停期间参数变更与配置同步（SD-14 / SD-24 / SD-25 / SD-15）**：`set_hdr_passthrough` 按运行时态（`PauseSender` 共享态优先）分流，暂停态视频记入 `pending_hdr_rebuild`，`resume_all_fast` / `resume_wallpaper_fast` 恢复时走 `rebuild_renderer` 应用新 mpv 参数；Image/GIF 在 `Playing | Paused` 均转发 `SetScalingMode`（`gdi_base::should_forward_scaling_mode`）；`sync_scaling_modes` 仅对生效模式变化的活跃显示器下发缩放，`sync_playback_settings` 仅广播变化的音量 / 静音 / 速度（音量后重下静音目标值），热重载与 `update_config` 共用；UI `apply_config` 在配置音频值相对上一份快照变化时同步运行时值。
 
 ### 两级触发（分级检测）
 
@@ -240,9 +243,15 @@
 
 **"跳过不更新基线"是正确性关键**：跳过轮次若把"当前（可能已冻结的）快照"写入基线，则"暂停 5s 后恢复"会在恢复后的首轮因基线过期而误判——把暂停期间的静止当成停滞。保持基线不变 ⇒ 判定始终比较"两个都真实在播放的时刻"，暂停 / 锁忙 / 模式切换都不会污染判定。
 
-### 自愈冷却
+### 自愈冷却（退避阶梯）
 
-常驻看护对**每个显示器**设有 `HEAL_COOLDOWN = 60s` 冷却（静态量 `LAST_HEAL_TS: LazyLock<Mutex<HashMap<String, Instant>>>`）。冷却期内再次判定停滞只记 `warn`、不重复自愈，避免"重启风暴"。退出编排（触发 ①）为一次性即时校验，不走该冷却。
+常驻看护对**每个显示器**维护自愈退避状态 `HealState { last_attempt, last_success, streak }`（静态量 `HEAL_STATES: LazyLock<Mutex<HashMap<String, HealState>>>`）：
+
+- **冷却阶梯** `HEAL_BACKOFF_LADDER = [60s, 300s, 900s]`：第 1 次尝试后冷却 60s、第 2 次 5min、第 3 次起 15min（封顶）。每次尝试（无论成败，停滞 / `Terminated` 两条自愈路径共用）都推进冷却起点并把连续计数 +1，冷却期内只记 `warn`、不重复自愈。
+- **稳定复位** `HEAL_STABLE_WINDOW = 300s`：成功自愈后，仅当该显示器在后续轮次持续存活（不再 `Terminated`）跨过 5min 稳定窗口，才清零连续计数（让下一次偶发故障重新按首次 60s 冷却处理）。重建后很快再次崩溃（崩溃循环）不清零，继续沿阶梯退避。
+- **为什么退避而不是固定 60s**：重建持续失败（源文件丢失 / WebView2 异常）或崩溃循环时，固定 60s 无条件重试会演变为长期资源风暴（每 60s 冷启动一次 mpv / wp-proc 并产生 WebView2 磁盘缓存）；退避让持续故障的长期资源占用可控，同时保留单次偶发故障的快速自愈。
+
+退出编排（触发 ①）为一次性即时校验，不走该冷却。
 
 ### 锁与阻塞
 
@@ -259,7 +268,7 @@
 - **F8 `terminate()` 失败仍继续 revive**：极端情况下 `heal_stalled_renderer` 在 `terminate()` 失败后仍 `revive_terminated()`，可能出现第二个 mpv 进程。**为什么不修**：孤儿进程由下次启动的 `cleanup_stale_child_processes` 兜底（失败路径收敛改动面大于收益）。
 - **F9 自愈窗口期 `active_wallpapers` 短暂陈旧**：`terminate()` 不清理 desktop 条目，恰逢 WorkerW 兜底检查 / Explorer 重启会走"无效 hwnd → 删条目"，随后重嵌再登记。**为什么不修**：最终一致、无残留（自愈窗口为秒级）。
 - **F10 `InputHook` 无 `Drop`**：极端 panic 路径可能残留低级钩子且槽位已空。**为什么不修**：既有多处显式 `shutdown`；加 `Drop` 涉及阻塞与重复卸载语义，需单独评估。
-- **F11 模式内"位图暂停 + Terminated"渲染器会被复活为 Playing**：`enter_pure_mode` 经 `revive_terminated` 会把该渲染器恢复为 Playing。**为什么不修**：这是"沉浸优先"的设计取舍（进入模式需呈现画面），退出后由补跑判定纠正，**非缺陷**。
+- **F11（已由 SD-30 修复，原"非缺陷"判定被复审推翻）**：`enter_pure_mode` 曾在暂停位图非空时仍经 `revive_terminated` 复活已终止渲染器（且为视频新建会播放的覆盖窗）；退出后全屏调和因 `prev_level == level` 恒 `NoOp`，不会补处置 → 暂停原因仍存续期间壁纸保持播放。现 `enter_pure_mode` 尊重暂停位图：跳过已终止渲染器的复活与视频覆盖窗创建，退出恢复也以「暂停位图为空」为门控。
 - **F12 全屏 terminate 在引擎锁忙时被跳过且不置 `FULLSCREEN_WAS`**：仅靠事件重复兜底。**为什么不修**：既有弱点；本轮缩短看护持锁时长（≈14s → ≈2s）后风险已下降。
 
 ### 覆盖边界：呈现层冻结不可见（spec `fix-pure-mode-exit-presentation-freeze`，2026-09-30）
@@ -479,10 +488,10 @@ wallpaper 模块是项目最大且最复杂的模块，整体架构清晰：`Wal
 | D-2 | mod.rs:691（trait `resume`） | 无生产调用点（生产 pause/resume 走 fast_path 的 `PauseCommand`） | 仅 gif.rs 单测直接调用 | Medium | ⏳ 待确认 |
 | D-3 | mod.rs:705（trait `process_pid`） | 无 trait 对象调用点；实际 PID 读取均走 `SubprocessRendererBase::process_pid` 固有方法 | web.rs:274/303、video.rs:724/935/1069 | Medium | ⏳ 待确认 |
 | D-4 | mod.rs:472（`PauseSender::state_version`） | 方法仅测试引用；字段由 `set_state` 写入但无生产读取者 | 仅 mod.rs 测试；登记契约 v41-W-005（前端集成为 v6.0 优化机会） | Low | ⏳ 待确认（公开 API） |
-| D-5 | manager.rs:31（`RendererConfig.arrangement`） | 字段生产零读取（嵌入用引擎字段 `self.arrangement`） | 读取仅 tests 2830/2844 | Low | ⏳ 待确认（pub 字段 + 测试读取） |
-| D-6 | manager.rs:1316-1321（`prepare_atomic_swap` 的 `_source`/`_wallpaper_type`） | 下划线前缀死参数，函数体未使用 | scheduler.rs:1159 调用点 | Low | ⏳ 待确认（公开签名） |
-| D-7 | gdi_base.rs:120（`GdiRendererBase::scaling_mode()`） | 生产零调用，仅本文件单测 | image/gif 直接读 `base.scaling_mode` 字段 | Low | ⏳ 待确认（pub API） |
-| D-8 | subprocess_base.rs:280-282（`SubprocessRendererBase::scaling_mode()`） | 生产零调用，仅单测 | video.rs:446 用字段 | Low | ⏳ 待确认（pub API） |
+| D-5 | manager.rs:31（`RendererConfig.arrangement`） | 字段生产零读取（嵌入用引擎字段 `self.arrangement`） | 读取仅 tests 2830/2844 | Low | ✅ 已清理（移除字段） |
+| D-6 | manager.rs:1316-1321（`prepare_atomic_swap` 的 `_source`/`_wallpaper_type`） | 下划线前缀死参数，函数体未使用 | scheduler.rs:1159 调用点 | Low | ✅ 已清理（签名收敛为 `(display_id)`） |
+| D-7 | gdi_base.rs:120（`GdiRendererBase::scaling_mode()`） | 生产零调用，仅本文件单测 | image/gif 直接读 `base.scaling_mode` 字段 | Low | ✅ 已清理（删除 getter，测试直读字段） |
+| D-8 | subprocess_base.rs:280-282（`SubprocessRendererBase::scaling_mode()`） | 生产零调用，仅单测 | video.rs:446 用字段 | Low | ✅ 已清理（删除 getter，测试直读字段） |
 | D-9 | mode_dispatch.rs:140-144 | Native 分支 `else` 不可达（`mode==Native ⟹ source 必为 File`） | `determine_wallpaper_mode`（:63-71）仅 Image + File + 原生支持才返 Native | Low | ✅ 已清理（移除不可达分支） |
 
 > **纠正前置结论**：`PauseReason::is_empty`（mod.rs:598）经复核**有生产调用**（fast_path.rs:270/337、manager.rs:1458），非死代码。
@@ -496,13 +505,13 @@ wallpaper 模块是项目最大且最复杂的模块，整体架构清晰：`Wal
 | R-2 | subprocess_base.rs:96/116-117/157 | 注释称「256MB」，实际常量 `SUBPROCESS_MEMORY_LIMIT_BYTES = 2048MB`（:139） | 注释与代码不符 | Low | ✅ 已清理（注释同步 2048MB） |
 | R-3 | 04-wallpaper模块.md:30-44 / :48 | 「文件清单」与「测试覆盖」行数严重陈旧（普遍为实测 50%~60%） | 见 8.4 | Medium | ✅ 已清理（按实测更新） |
 | R-4 | manager.rs:1008 vs 1075 | `embed_and_register_renderer` 与 `reembed_and_register_renderer` 的嵌入→失败回滚→after_embed 逻辑近乎逐行重复 | 1015-1052 ≡ 1087-1122 | Medium | ⏳ 待确认 |
-| R-5 | manager.rs:509 & 512 | `source_clone = source.clone()` 后紧跟 `original_source = source_clone.clone()` 多余克隆 | W-008 代码段 | Low | ⏳ 待确认（W-008 区） |
-| R-6 | manager.rs:646-651 | `set_speed` 声明 `async` 但函数体无 `.await`（伪异步） | commands/wallpaper.rs:1305 | Low | ⏳ 待确认（签名影响调用方） |
-| R-7 | manager.rs:2215/2236/2262 | `construct_renderer` 三分支重复「`if clear_native { clear_native_wallpaper() }` + warn」样板 | — | Low | ⏳ 待确认 |
-| R-8 | fast_path.rs:39-50 / 63-74 | `pause_wallpaper_fast`/`resume_wallpaper_fast` 逐行同构（仅命令与文案不同）；`*_fast` 单屏函数重复同一 warn 文案 | — | Low | ⏳ 待确认（v41-W-004 区） |
-| R-9 | fast_path.rs:266-269/329-332/385-388/417-420 | `pause_reasons.lock().map_err(...)` 防中毒样板 ×4 重复 | — | Low | ⏳ 待确认（W-004 区） |
-| R-10 | fast_path.rs:166-229 | `broadcast_set_volume_fast`/`broadcast_toggle_mute_fast` 各自手写同一遍历聚合骨架 | — | Low | ⏳ 待确认（收益边际） |
-| R-11 | mode_dispatch.rs:117-174 | 同步 `set_wallpaper` 与 `src-tauri/commands/wallpaper.rs` 三阶段异步路径并行重复 | 文件头自述「两条路径独立维护，互不调用」 | Medium | ⏳ 待确认（N-004 / v41-W-006） |
+| R-5 | manager.rs:509 & 512 | `source_clone = source.clone()` 后紧跟 `original_source = source_clone.clone()` 多余克隆 | W-008 代码段 | Low | ✅ 已消解（W-008 同步重启随阶段 1 删除） |
+| R-6 | manager.rs:646-651 | `set_speed` 声明 `async` 但函数体无 `.await`（伪异步） | commands/wallpaper.rs:1305 | Low | ✅ 已清理（`set_speed` / `set_speed_for_all` 同步化） |
+| R-7 | manager.rs:2215/2236/2262 | `construct_renderer` 三分支重复「`if clear_native { clear_native_wallpaper() }` + warn」样板 | — | Low | ✅ 已清理（`clear_native_if_needed` helper） |
+| R-8 | fast_path.rs:39-50 / 63-74 | `pause_wallpaper_fast`/`resume_wallpaper_fast` 逐行同构（仅命令与文案不同）；`*_fast` 单屏函数重复同一 warn 文案 | — | Low | ⏳ 待确认（语义独立，保留） |
+| R-9 | fast_path.rs:266-269/329-332/385-388/417-420 | `pause_reasons.lock().map_err(...)` 防中毒样板 ×4 重复 | — | Low | ✅ 已清理（`lock_pause_reasons` helper） |
+| R-10 | fast_path.rs:166-229 | `broadcast_set_volume_fast`/`broadcast_toggle_mute_fast` 各自手写同一遍历聚合骨架 | — | Low | ✅ 已清理（`collect_per_display` 聚合 helper） |
+| R-11 | mode_dispatch.rs:117-174 | 同步 `set_wallpaper` 与 `src-tauri/commands/wallpaper.rs` 三阶段异步路径并行重复 | 文件头自述「两条路径独立维护，互不调用」 | Medium | ✅ 已清理（Native 窄入口 + 共享 `wallpaper_switch` 编排） |
 | R-12 | fast_path.rs:265-293 ↔ manager.rs:1456-1466 | `pause_all_fast` 与 `apply_pause_reasons_to` 的 sender 遍历/补发逻辑概念重叠 | — | Low | ⏳ 待确认（DR-20 契约） |
 | R-13 | gdi_base.rs:335 / 511 | `paint_with_double_buffer` 与 `paint_image_with_double_buffer` 骨架逐行重复（仅上屏方式不同） | 344-376≡520-550、407-438≡572-602 | Medium | ⏳ 待确认 |
 | R-14 | image.rs:47-58 ↔ gif.rs:72-84 | `WallpaperCommand` 与 `GifCommand` 仅差一个 `SetSpeed` 变体 | — | Medium | ⏳ 待确认（W-TD-010/017） |
@@ -517,7 +526,7 @@ wallpaper 模块是项目最大且最复杂的模块，整体架构清晰：`Wal
 | R-23 | video.rs 39 处 / web.rs 18 处 | `unwrap_or_else(\|e\| e.into_inner())` 中毒锁恢复模式散落 | — | Low | ⏳ 待确认（机械替换） |
 | R-24 | video.rs:47-57↔610-619；488-520↔531-555 | mpv 布尔解析 / 属性查询循环骨架重叠（缺省语义不同） | — | Low | ⏳ 待确认 |
 | R-25 | subprocess_base.rs:346-433 | `find_window_by_title`/`find_window_by_class` 共享同一轮询骨架 | — | Low | ⏳ 待确认 |
-| R-26 | subprocess_base.rs:89 ↔ src-tauri/platform/fullscreen.rs:555 | `"MirrorStarWallpaper"` 窗口属性字面量跨 crate 重复定义 | — | Medium | ⏳ 待确认（跨 crate 契约） |
+| R-26 | subprocess_base.rs:89 ↔ src-tauri/platform/fullscreen.rs:555 | `"MirrorStarWallpaper"` 窗口属性字面量跨 crate 重复定义 | — | Medium | ✅ 已清理（core 共享 `WALLPAPER_WINDOW_PROP` 常量） |
 | R-27 | video.rs:319 / 670 ↔ ipc/client.rs:53 | 命名管道完整路径 `\\.\pipe\{}` 拼接重复 | — | Low | ⏳ 待确认 |
 | R-28 | video.rs:318 ↔ mirrorstar-ui/src/preview/video.rs:533 | `build_mpv_args` 跨 crate 部分重复（用途已分叉） | — | Low | ⏳ 待确认 |
 
@@ -525,8 +534,8 @@ wallpaper 模块是项目最大且最复杂的模块，整体架构清晰：`Wal
 
 | # | 位置 | 问题 | 证据 | 级别 | 处置 |
 |---|---|---|---|---|---|
-| O-1 | manager.rs:797（`SetWallpaperPending.clear_native`） | **W-012** 恒为 false（786 先关闭→797 `is_native_mode` 必 false），恒值字段增加认知负担 | 消费点 mode_dispatch.rs:161 | Low | ⏳ 待确认（W-012） |
-| O-2 | manager.rs:2300-2307（`create_and_play_renderer`） | `construct_renderer(.., true)` 的单行包装 | 唯一外部调用 commands/wallpaper.rs:1076 | Low | ⏳ 待确认（公开 API） |
+| O-1 | manager.rs:797（`SetWallpaperPending.clear_native`） | **W-012** 恒为 false（786 先关闭→797 `is_native_mode` 必 false），恒值字段增加认知负担 | 消费点 mode_dispatch.rs:161 | Low | ✅ 已清理（移除 `clear_native` 与未使用 `mode` 字段） |
+| O-2 | manager.rs:2300-2307（`create_and_play_renderer`） | `construct_renderer(.., true)` 的单行包装 | 唯一外部调用 commands/wallpaper.rs:1076 | Low | ✅ 已清理（随阶段 1 删除） |
 | O-3 | manager.rs:146-150（`SwapOutcome`） | 单变体枚举（仅 `Committed`），信息量等价 `()` | src-tauri/scheduler 使用 | Low | ⏳ 待确认（跨模块契约） |
 | O-4 | manager.rs:4144 / 4303 | `include_str!` 源码文本契约测试（脆弱文本断言） | — | Low | ⏳ 待确认 |
 | O-5 | gdi_base.rs:713-721 | `spawn_pause_forwarder` 11 参数；`make_pause`/`make_resume` 恒为无捕获闭包 | image.rs:362-363、gif.rs:472-473 | Low | ⏳ 待确认 |

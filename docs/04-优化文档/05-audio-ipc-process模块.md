@@ -48,7 +48,7 @@
 
 ### 1.3 测试覆盖
 
-- **audio**：26 个单元测试（2026-11-04 复核实测；24 为历史快照），覆盖 `new_disabled` 降级路径、`set_process_volume` clamp、`is_pid_running` / `collect_stale_pids` 辅助函数、v41-A-001 COM 恢复路径。**核心 WASAPI 交互路径（`with_session` cache hit/miss + 真实会话枚举）仅在 `#[ignore]` 真机测试中覆盖**（`v41_a003_real_com_cache_hit_miss_e2e`），CI 中无端到端验证。
+- **audio**：30 个单元测试（2026-12-30 复核实测；24 为历史快照），覆盖 `new_disabled` 降级路径、`set_process_volume` clamp、`is_pid_running` / `collect_stale_pids` 辅助函数、v41-A-001 COM 恢复路径与 SD-33 设备变更标志消费。**核心 WASAPI 交互路径（`with_session` cache hit/miss + 真实会话枚举）仅在 `#[ignore]` 真机测试中覆盖**（`v41_a003_real_com_cache_hit_miss_e2e`），CI 中无端到端验证。
 - **ipc**：63 个单元测试（`client.rs` 41 + `mpv_protocol.rs` 10 + `wp_proc.rs` 12，2026-11-04 实测），覆盖 `Backoff` 序列、`read_line_with_limit` OOM 防护与 I-001 / v41-I-001 UTF-8 截断处理；3 个集成测试（`tests/ipc_timeout.rs`）通过真实命名管道验证 I01/I03 总体超时；`wp_proc.rs` 内嵌 2 个 I04 真实管道超时测试。覆盖较完整。
 - **process**：29 个测试覆盖 `escape_windows_arg`（含 N-009/P-005 拒绝换行/NUL）、P01 STILL_ACTIVE 误判修复、P03 pid() 退出后返回 None、P-001 句柄泄漏量化测试。**仅 1 个测试标 `#[ignore]`（`start_after_stop_immediate_does_not_reuse_pid`，PID 复用属 OS 行为，防 CI flaky）；句柄泄漏量化测试已重命名为 `start_after_exit_does_not_leak_handles`（10 轮/阈值 8）且 CI 可执行**。
 
@@ -90,6 +90,7 @@
 - ✅ **回调线程模型**：`OnDefaultDeviceChanged`（仅 `eRender` + `eMultimedia` 角色实质处理，其余方法/角色返回 `S_OK`）内只置 `AtomicBool` + 投递无界 channel，不取 `VolumeControl` 内在锁、不做阻塞 COM 调用；由专用工作线程 `device_watch_loop`（自带 `CoInitializeEx(MTA)`，`recv_timeout` 500ms 轮询 `shutdown`）串行执行重下发，避免回调线程重入死锁。
 - ✅ **设备变更后重下发**：`VolumeControl` 缓存「最近一次用户设定的音量 / 静音态」（`set_process_volume` / `set_process_mute` 成功路径更新，失败不更新）；`redispatch_after_device_change` 在设备变更后重建 enumerator → 取新默认渲染端点 → 新会话管理器 → 查到 pid 会话即重下发缓存值（成功记 `info` 日志）。
 - ✅ **静默失败已修正**：`with_session` 的「枚举不到会话」重试条件改为 `is_not_found && !device_changed` —— 即**设备刚变更时**必定触发一次 `refresh_session_manager` 重试，而非静默跳过。
+- ✅ **设备变更后不再依赖首次失败（SD-33，2026-12-30）**：`with_session` 进入即消费 `device_changed` 标志，置位时先无条件调用 `refresh_session_manager`（重绑新端点会话管理器并清空 `session_cache`）再执行首次尝试——避免缓存中的旧端点会话指针「调用成功但作用于已失效会话」导致新设备音量不随动；下方 A-001 失败重试逻辑保持不变。单测 `test_device_changed_flag_consumed_before_first_session_attempt` 覆盖标志在首次尝试前被消费。
 - ✅ **真机验证**：以真实 mpv 音频会话 + `IPolicyConfig` 实际切换默认播放端点复现，确认 ① 注册回调成功 ② 每次变更后重下发执行（日志 `默认音频端点变更后已重下发用户音量/静音设定`）③ 会话音量保持用户设定值 30% ④ `Drop` 注销与线程回收约 0.9ms 完成、无悬挂。原 `// TODO(A-001)` 注释已移除。
 - 关联技术债 **A-TD-001 已消解**（`device_enumerator` 字段重新引入并真实服务于监听注册，不再是死字段）。
 

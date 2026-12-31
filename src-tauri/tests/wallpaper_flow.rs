@@ -5,14 +5,15 @@
 //! set_speed 命令和错误路径。
 //!
 //! Tauri 命令层（`commands/wallpaper.rs`）是 `WallpaperEngine` 方法的薄封装：
-//! - `set_wallpaper` 命令 → `engine.prepare_for_wallpaper` + `engine.embed_and_register_renderer`
+//! - `set_wallpaper` 命令 → 共享切换编排 `wallpaper_switch::switch_wallpaper`
+//!   （底层三阶段原语 `prepare_set_wallpaper` / `complete_set_wallpaper` 与原子交换）
 //! - `get_wallpaper_state` 命令 → `engine.get_wallpaper_state_fast`
 //! - `pause_wallpaper` 命令 → `engine.pause_wallpaper_fast`
 //! - `resume_wallpaper` 命令 → `engine.resume_wallpaper_fast`
-//! - `set_volume` 命令 → `engine.set_volume_fast`
-//! - `toggle_mute` 命令 → `engine.toggle_mute_fast`
-//! - `set_scaling_mode` 命令 → `engine.set_scaling_mode`
-//! - `set_speed` 命令 → `engine.set_speed`
+//! - `apply_playback_setting` 命令 → `engine.broadcast_set_volume_fast` /
+//!   `broadcast_set_mute_fast` / `engine.set_speed_for_all`
+//! - `apply_scaling_mode` 命令 → `wallpaper_switch::apply_scaling_mode_to_display`
+//!   （视频屏重建）/ `apply_scaling_mode_for_all`（广播）/ `engine.set_scaling_mode`
 //!
 //! 因此直接测试 WallpaperEngine 公开方法即可覆盖命令背后的逻辑。
 //! 注：需要访问私有字段的更细致测试已在 mirrorstar-core 的 manager.rs 单元测试中覆盖。
@@ -48,11 +49,7 @@ fn test_wallpaper_lifecycle_full_flow() {
     let path = "/test/wallpaper.mp4".to_string();
     let source = WallpaperSource::File(path.clone());
 
-    // ── set_wallpaper 等价路径：prepare + embed ──
-    // prepare_for_wallpaper 关闭现有壁纸（无壁纸时为 no-op）
-    let prepare_result = engine.prepare_for_wallpaper(&display_id, WallpaperType::Video);
-    assert!(prepare_result.is_ok(), "prepare_for_wallpaper 应成功");
-
+    // ── set_wallpaper 等价路径：三阶段嵌入注册 ──
     // embed_and_register_renderer 注册 MockRenderer（对应 set_wallpaper 命令阶段 3）
     let renderer = Box::new(MockRenderer::new());
     let embed_result =
@@ -109,13 +106,11 @@ fn test_set_wallpaper_replaces_existing() {
         .unwrap();
     assert!(engine.has_wallpaper(&display_id));
 
-    // prepare_for_wallpaper 应关闭现有壁纸
-    engine
-        .prepare_for_wallpaper(&display_id, WallpaperType::Video)
-        .unwrap();
+    // close_wallpaper 关闭现有壁纸（三阶段 prepare_set_wallpaper 的关闭步骤）
+    engine.close_wallpaper(&display_id).unwrap();
     assert!(
         !engine.has_wallpaper(&display_id),
-        "prepare_for_wallpaper 应关闭现有壁纸"
+        "close_wallpaper 应关闭现有壁纸"
     );
 
     // 第二次设置
@@ -301,16 +296,16 @@ async fn test_set_speed() {
         .unwrap();
 
     // 设置播放速度
-    let result = engine.set_speed(&display_id, 2.0).await;
+    let result = engine.set_speed(&display_id, 2.0);
     assert!(result.is_ok(), "set_speed 应成功");
 
     // 测试边界值
     assert!(
-        engine.set_speed(&display_id, 0.25).await.is_ok(),
+        engine.set_speed(&display_id, 0.25).is_ok(),
         "速度 0.25 应成功"
     );
     assert!(
-        engine.set_speed(&display_id, 4.0).await.is_ok(),
+        engine.set_speed(&display_id, 4.0).is_ok(),
         "速度 4.0 应成功"
     );
 }
@@ -321,7 +316,7 @@ async fn test_set_speed() {
 #[ignore = "需 Windows 真机 COM/音频环境"]
 #[test]
 fn test_invalid_display_id_pause_resume() {
-    let engine = match create_test_engine() {
+    let mut engine = match create_test_engine() {
         Some(e) => e,
         None => panic!("COM/音频环境不可用：测试辅助返回 None（此测试标记为 #[ignore]，应仅在 Windows 真机环境通过 --ignored 运行）"),
     };
@@ -636,7 +631,7 @@ async fn test_set_speed_invalid_display_id() {
         None => panic!("COM/音频环境不可用：测试辅助返回 None（此测试标记为 #[ignore]，应仅在 Windows 真机环境通过 --ignored 运行）"),
     };
     // 不存在的 display_id 且无渲染器 → set_speed 内部 get_mut 返回 None，no-op，返回 Ok
-    let result = engine.set_speed("nonexistent_display", 1.0).await;
+    let result = engine.set_speed("nonexistent_display", 1.0);
     assert!(result.is_ok(), "对不存在的 display_id set_speed 应返回 Ok");
 }
 

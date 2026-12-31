@@ -213,11 +213,6 @@ pub fn ghost_from_path(
     Ok(Image::from_rgba8(buffer))
 }
 
-/// 判断本地文件是否存在（供"源文件缺失"判定）。
-pub fn path_exists(path: &str) -> bool {
-    !path.is_empty() && Path::new(path).exists()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,12 +351,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn path_exists_false_for_empty_and_missing() {
-        assert!(!path_exists(""));
-        assert!(!path_exists("C:/definitely/not/here.png"));
     }
 
     /// 构造纯色 RGBA 源图（尺寸 ≥ 目标，保证 cover 有内容）。

@@ -376,7 +376,7 @@ desktop 模块经过 v3.0→v3.5 共 5 轮修复（D01-D12），事务回滚契�
 4. `crate::pure_mode::lift_window_to_rect` 置顶全屏（**请求** 1920×1080、无边框；尺寸须由上一条保证，非 mpv 自适配的天然结果）；
 5. `after_embed()` 从头 `loadfile`（与 boot"窗口稳定嵌入后 loadfile"语义一致）。
 
-该临时渲染器登记进既有 `pure_mode_temp`。退出**仅 `pure_mode_temp.drain(..)` 销毁覆盖窗**（原窗口显露、继续播放；原 mpv **从不重启**）。原窗口的 `wallpapers` / `wallpaper_sources` / `wallpaper_mode` / `active_wallpapers` / `pause_senders` 条目**全程不变**。GDI(Image/Gif) / Web / Native 路径不变（仍走摘出置顶 + 回嵌）。每个视频覆盖步骤失败即 best-effort `terminate()` 该临时渲染器并放弃本显示器覆盖（`error!`），**不回滚整个进入流程**，原窗口不受影响。
+该临时渲染器登记进既有 `pure_mode_temp`。**覆盖窗成功 `loadfile` 后经 `PauseSender` 暂停原视频窗口**（Span 下由首个全虚拟屏覆盖窗接管的其余视频屏原窗口同样暂停），消除原窗口 + 覆盖窗的双实例解码与双路音频；原 mpv 进程**从不重启**。退出时先 `pure_mode_temp.drain(..)` 销毁覆盖窗，再按「暂停位图为空且原渲染器非 `Terminated`」恢复原窗口播放（SD-30）。原窗口的 `wallpapers` / `wallpaper_sources` / `wallpaper_mode` / `active_wallpapers` / `pause_senders` 条目**全程不变**。GDI(Image/Gif) / Web / Native 路径不变（仍走摘出置顶 + 回嵌）。每个视频覆盖步骤失败即 best-effort `terminate()` 该临时渲染器并放弃本显示器覆盖（`error!`），**不回滚整个进入流程**，原窗口不受影响（既未暂停也不受影响）。
 
 **覆盖窗全屏尺寸契约**：mpv 默认 `auto-window-resize=yes`，会在 `loadfile` 载入视频时按**工作区**尺寸（例：1920×1040，任务栏占 40px）与视频宽高比（16:9）自适配窗口，覆写 `lift_window_to_rect` 请求的 1920×1080——实测覆盖窗被改成 **1848×1040 @ (36,20)**。因此视频覆盖分支必须在 `lift_window_to_rect` **之前**、且**早于 `after_embed()`（即早于 `loadfile`）**调用 `VideoRenderer::disable_auto_window_resize()`（经 mpv IPC `set_property("auto-window-resize","no")`）；**在 `loadfile` 之后再设置无效**（实测）。该调用为 **best-effort**：IPC 不可用仅 `warn`，不阻断覆盖流程。
 
@@ -384,7 +384,8 @@ desktop 模块经过 v3.0→v3.5 共 5 轮修复（D01-D12），事务回滚契�
 
 **已知限制**：
 
-- 模式内**双解码**：原窗口（WorkerW 内继续播放）与覆盖窗口同时解码同一视频；
+- 模式内原窗口在覆盖窗接管后**已暂停**（不再双实例解码/双路音频）；但暂停的 mpv 仍驻留内存（不退出以保留退出即时恢复与 WorkerW 层健康）；
+- 暂停位图非空（全屏 / 电池 / 托盘暂停）时进入纯净模式：不复活已终止渲染器、不为视频创建覆盖窗（不启动新解码实例），该显示器保持原状（SD-30）；
 - 进入时多约 **0.3–0.5s** 构建覆盖窗口；
 - 运行时不检测"呈现冻结"（存活探针只看时钟，成本高的截图级检测不做）。
 

@@ -455,11 +455,26 @@ MirrorStar 使用 `PauseReason(pub u8)` 位图协调多个暂停来源（`crates
 - **`resume_all_fast(reason)`**：仅 `*reasons &= !reason`（clear 指定 bit）。若其他 reason 仍活跃（位图非空），不发 Resume；**位图清空时向所有 `PauseSender` 发送 `Resume`**——即使此前未由本 reason 置位（如部分失败/位图丢失），也发送一次幂等 `Resume` 兜底自愈（W-004）。清空时对 `Terminated` 的视频/网页渲染器调用 `revive_terminated`（`play()` + 重嵌 + `after_embed`）。
 - **部分失败不回滚 bit**：保证已成功暂停的渲染器仍能被 `resume_all_fast` 恢复。
 - **UI 恢复解除托盘暂停（SD-50）**：`resume_wallpaper` 在 `TRAY` 位仍置位时走 `resume_all_fast(PauseReason::TRAY)`：清 `TRAY` 位（位图清空时向全部 sender 发 Resume——托盘暂停是全局的），同步 `tray_paused` 与托盘菜单文本（"暂停壁纸"）并 `scheduler.wake.notify_waiters()` 重算 deadline；若其他暂停原因（全屏 / 电池）仍活跃则只清 `TRAY` 位不发 Resume。避免「托盘暂停 → UI 恢复」后 `TRAY` 位永久残留导致定时轮换停摆、全屏暂停失效与托盘文本错位。
+- **legacy / 嵌入路径补发暂停（SD-05）**：`register_renderer_maps` 在写入 `pause_senders` / `wallpapers` 后统一调用 `apply_pause_reasons_to`——全局暂停位图非空时对新注册渲染器补发 `Pause`（覆盖 legacy 三阶段 Web / 纯模式 / 无旧窗回退与原子交换换槽），避免暂停期间新建壁纸以 Playing 启动。
+- **全屏确认失败回退登记态（SD-08）**：确认线程被原子交换 / 纯净模式守卫跳过，或暂停 / 终止部分失败时，回退 `FULLSCREEN_WAS=false` 并将 `FULLSCREEN_LEVEL` 恢复为调度前级别（仅当意图代数未被新确认取代）；2s 周期复查（watchdog）会重新进入 Pause / Terminate 分支补一次确认，避免 `prev_level == level` 恒 `NoOp` 导致壁纸在全屏期间持续播放且不重试。
+- **全屏会话中动作变更生效（SD-18）**：确认线程成功执行后写入 `SESSION_APPLIED_ACTION`（`end_session` 清空）。`reconcile_fullscreen` 的 `NoOp` 分支（真全屏且 `was_fullscreen`）比对「已应用动作 vs 当前配置动作」：`Pause → Terminate` 经同一确认链路补调度终止（`is_action_sync=true`，`ACTION_SYNC_IN_FLIGHT` 在途去重，RAII 守卫覆盖全部退出路径），成功写入新动作、失败不回退登记态（保留差异由下轮调和重试）；`Terminate → Pause` 不再重启已终止进程（保持终止更省资源），仅同步记录。`ACTION_SYNC` 失败不再走 SD-08 的 `FULLSCREEN_LEVEL` 回退（否则 `prev_level == level` 会阻止重试）。
+- **原子交换守卫（SD-46）**：`try_resume_all_fast` 与 `try_pause_all_fast` / `try_heal_desktop_layer` 一致，在 `atomic_swap_in_progress()` 时返回 `None` 跳过本次（由事件重复触发 / 周期复查重试），避免换槽 build 阶段并发恢复造成状态抖动。
+- **暂停期间窗口失效的重建（SD-27）**：全屏 / 电池 / 托盘暂停期间若 Explorer 重启或 Win+Tab 抬起桌面销毁了壁纸窗口（`hwnd` 缺失或 `IsWindow` 为假，GDI 线程已退出），`heal_desktop_layer` 依暂停语义跳过 `Dead` 重建；暂停解除时 `resume_all_fast` 对窗口失效或 `Resume` 发送失败的显示器按桌面层自愈同一链路 `rebuild_renderer(terminate → play → reembed)` 重建，不再只记失败等 300s 兜底 tick。
+- **单屏手动暂停（SD-31）**：`WallpaperEngine::manual_paused`（`Mutex<HashSet<String>>`）记录 UI `pause_wallpaper` 暂停的显示器，与全局 `PauseReason` 位图正交（位图仍只表达 fullscreen / battery / tray 的全局暂停语义）：
+  - `pause_wallpaper_fast` 发送 Pause 后记录该屏；`resume_wallpaper_fast` 解除标记（若全局位图非空则不下发 Resume，保持全局暂停语义）；`broadcast_resume_fast` 先清空整个集合。
+  - `apply_pause_reasons_to` 同时检查位图与手动集合：轮换换槽 / legacy 重注册对该屏新渲染器补发 Pause。
+  - `resume_all_fast` 跳过手动暂停屏（不随全屏 / 电池 / 托盘的全局恢复播放）；若该屏渲染器被全屏终止或窗口失效而 `revive_terminated` / `rebuild_renderer` 重建，重建成功后补发 Pause 保持暂停态。
+  - `heal_desktop_layer` 重建 `Dead` 渲染器后对手动暂停屏补发 Pause；`close_wallpaper_by_path`（壁纸删除）与 `cleanup_internal`（退出）清理对应标记。
+- **暂停期间的播放参数变更（SD-14 / SD-24）**：
+  - 视频暂停期间切换 HDR 直通：`set_hdr_passthrough` 以运行时状态判定（`PauseSender` 共享态优先，`base.state` 回退），暂停态不立即重建（避免误恢复 / 打断暂停），记入 `pending_hdr_rebuild`；`resume_all_fast` / `resume_wallpaper_fast` 恢复时对该屏走 `rebuild_renderer`（`terminate → play → reembed`）用新 mpv 启动参数重启；`Terminated` 屏由 `revive_terminated` 的 `play()` 直接使用新标志；重建成功 / 新注册 / 关闭 / 退出清理消费标记。
+  - Image / GIF 暂停期间改缩放：`set_scaling_mode` 在 `Playing | Paused` 都转发 `SetScalingMode`（`gdi_base::should_forward_scaling_mode`），壁纸线程更新线程内 `scaling_mode`，恢复 / 暂停态重绘按新模式呈现（此前仅 `Playing` 发送，暂停期间改缩放恢复后仍按旧模式绘制）。
+  - 配置同步（热重载 / `update_config`）：`sync_scaling_modes` 对比 `scaling.modes` 与当前生效模式差异，仅对变化的活跃显示器下发 `set_scaling_mode`（SD-25）；`sync_playback_settings` 比较引擎种子差异，仅广播变化的音量 / 静音 / 速度（SD-15，音量后重下静音目标值，避免 `SetVolume` 清除静音态）；UI `apply_config` 仅当配置音频值相对上一份快照变化时覆盖本地运行时值（外部热重载生效，本地乐观回显不覆盖）。
+- **托盘菜单与自动暂停同步（SD-52）**：托盘「暂停/恢复壁纸」文本与 `tray_paused` 以引擎全局暂停位图为权威（含全屏 / 电池自动暂停与托盘暂停）。`try_pause_all_fast` / `try_resume_all_fast` / `pause_all_fast_blocking` / `resume_all_fast_blocking` / `terminate_all_fast_blocking` 处置后经 `sync_tray_pause_ui_from_engine` 同步托盘（状态未变幂等跳过）；托盘点击改读引擎位图决定方向：未暂停 → 置 `TRAY` 位；若已因自动原因暂停 → 清除位图中全部已置位全局原因（`TRAY` / `FULLSCREEN` / `BATTERY`），最后一个原因清除时 `resume_all_fast` 仅下发一次 Resume / 重建；部分失败回置位时托盘保持暂停文本。UI `resume_wallpaper` 解除 `TRAY` 位后按剩余位图同步托盘文本（其他自动暂停原因仍活跃时不误显示「暂停壁纸」）。
 - `FULLSCREEN_WAS` / `POWER_WAS_ON_BATTERY` 只是**事件状态标志**（防重复触发、记录"此前是否已处置过"），**不替代 PauseReason 位图**；暂停/恢复的协调语义以位图为准。
 
 ### 2.1 电池供电监测
 
-电池供电监测采用 **`WM_POWERBROADCAST` 事件驱动**方式（`handle_power_status_change` 函数，由 `PBT_APMPOWERSTATUSCHANGE` 触发），而非 5 秒轮询 `GetSystemPowerStatus`。开关 `pause.pause_on_battery` 默认 **false**（需用户在设置面板启用）：
+电池供电监测采用 **`WM_POWERBROADCAST` 事件驱动**方式（`handle_power_status_change` 函数，由 `PBT_APMPOWERSTATUSCHANGE` 触发），而非 5 秒轮询 `GetSystemPowerStatus`；此外在**应用启动**（SD-29，避免笔记本电池供电下启动不暂停）、**纯净模式退出**与**设置面板切换 `pause_on_battery`**（SD-54，立即暂停 / 恢复）时主动调用 `reevaluate_now()` 补评估一次。这些一次性入口没有周期 watchdog，若恰逢引擎锁忙 / 原子交换守卫 / 纯模式守卫被跳过，`reevaluate_now` 会以 400ms 间隔有限次重试（最多 8 次），避免电池暂停或恢复永久错过。开关 `pause.pause_on_battery` 默认 **false**（需用户在设置面板启用）：
 
 ```rust
 /// 处理电源状态变化（由 WM_POWERBROADCAST / PBT_APMPOWERSTATUSCHANGE 触发）
@@ -813,6 +828,8 @@ sequenceDiagram
 | 轮换调度器（`scheduler.rs`） | **定时轮换**在 `pure_mode::is_active() || pause_reasons 非空` 时抑制；**手动"下一张"/活跃池立即换图**不受暂停位图限制，但纯净模式内跳过；退出时 `wake` 重算 deadline |
 
 - 纯净模式自身**不占用 `PauseReason` 位**：该位图对非空原因统一发 `PauseCommand::Pause`，而模式的目标是"抑制轮换/处置但不停播"，塞入位图会污染语义。
+- **进入尊重暂停位图（SD-30）**：暂停位图非空（全屏 / 电池 / 托盘暂停）时，`enter_pure_mode` **不复活**已终止（无窗口）渲染器、**不为视频新建会播放的临时覆盖窗**（不启动新 mpv），仅对仍存活的非视频窗口摘出置顶（呈现当前静止画面）。避免退出后全屏调和因 `prev_level == level` 走 `NoOp` 不补处置，壁纸在暂停原因仍存续期间保持播放。
+- **视频覆盖单实例化**：纯净模式视频临时覆盖窗成功 `loadfile` 后暂停原视频窗口（`PauseCommand::Pause`，计入 `PureModeState.paused_videos`；Span 下其余视频屏的原窗口同样暂停），消除原窗口 + 覆盖窗的 2N / N+1 双实例解码与双路音频；退出（先终止覆盖窗）与进入回滚时经 `resume_pure_mode_paused_videos` 恢复——仅当暂停位图为空且渲染器非 `Terminated` 才补发 `Resume`。
 - **退出后补跑**：`fullscreen::reevaluate_now()` 调用 `reconcile_fullscreen("pure_mode_exit")` 补跑一次全屏状态调和；`power::reevaluate_now()` 复用 `handle_power_status_change` 补跑一次电源判定，纠正模式期间冻结的状态漂移。
 
 ***

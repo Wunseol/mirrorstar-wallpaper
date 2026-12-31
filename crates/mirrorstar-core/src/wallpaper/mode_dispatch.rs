@@ -31,16 +31,18 @@
 //!
 //! ## 分发风格
 //!
-//! 模式分发统一在 `WallpaperEngine::set_wallpaper` 中通过 `pending.mode` 判断：
-//! Native 分支调用 `set_native_wallpaper_internal`（返回 `Result`），
-//! WorkerW 分支调用 `construct_renderer` + `complete_set_wallpaper`（返回 `Result`）。
-//! 所有分支均返回 `Result<(), MirrorStarError>`，错误用 `MirrorStarError` 包装。
+//! 本模块只保留纯函数模式判定（[`determine_wallpaper_mode`] /
+//! [`determine_wallpaper_mode_with_workerw_override`]）与 Native 窄入口
+//! （[`WallpaperEngine::set_native_wallpaper_for_display`]）。
+//! WorkerW 壁纸的设置/切换（含视频缩放模式重启）统一由壳层共享切换编排
+//! （`src-tauri/src/wallpaper_switch.rs::switch_wallpaper`）执行：锁外构建渲染器
+//! （`construct_renderer`）、原子交换或三阶段回退；core 不再保留同步 WorkerW 编排。
 
 use crate::desktop::native_wallpaper;
 use crate::wallpaper::{ScalingMode, WallpaperSource, WallpaperType};
 use crate::MirrorStarError;
 
-use super::manager::{construct_renderer, WallpaperEngine};
+use super::manager::WallpaperEngine;
 
 /// 壁纸模式：跟踪当前壁纸使用原生 API 还是 WorkerW 嵌入
 #[derive(Debug, Clone, PartialEq)]
@@ -90,99 +92,33 @@ pub fn determine_wallpaper_mode_with_workerw_override(
 }
 
 impl WallpaperEngine {
-    /// 设置壁纸到指定显示器（同步路径：在 engine 锁内完成全流程）
+    /// Native 模式窄入口：关闭指定显示器现有壁纸后，用 Windows 原生 API 设置静态壁纸。
     ///
-    /// # 职责边界（N-004）
+    /// 仅处理 Native 路由（`SystemParametersInfo` + `wallpaper_mode`/`wallpaper_sources`
+    /// 登记 + SD-04 缩放记忆写回）。WorkerW 壁纸的设置/切换由壳层共享切换编排执行
+    /// （`src-tauri/src/wallpaper_switch.rs::switch_wallpaper`），core 不再保留同步
+    /// WorkerW 编排，因此本入口不接受 WorkerW 类型的目标。
     ///
-    /// 本方法是**同步路径**入口，负责模式分发（Native vs WorkerW）并执行具体设置：
-    /// - Native 模式：委托给 `set_native_wallpaper_internal`（消除重复调用）
-    /// - WorkerW 模式：调用 `ensure_desktop_ready_with_retry` → 创建渲染器 →
-    ///   `embed_and_register_renderer`
-    ///
-    /// 与之并行的还有 `src-tauri/src/commands/wallpaper.rs::set_wallpaper` 的
-    /// **3 阶段异步路径**：`prepare_for_wallpaper` → `create_and_play_renderer`
-    /// （锁外）→ `embed_and_register_renderer`。两条路径独立维护，互不调用。
-    ///
-    /// 调用者：`WallpaperEngine::set_scaling_mode` 在视频壁纸切换缩放模式时
-    /// 调用本方法重启渲染器。
-    ///
-    /// # W04 锁范围说明
-    ///
-    /// 本方法内部使用 `prepare_set_wallpaper` / `complete_set_wallpaper` 分阶段
-    /// 执行，但作为 `&mut self` 便利方法，整个调用仍持有 engine 锁（包括
-    /// `construct_renderer` 内的 `play()`，最长达 8s 的 IPC 连接）。
-    ///
-    /// 需要将 `play()` 移出 engine 锁范围的调用方应直接使用三阶段 API：
-    /// `prepare_set_wallpaper`（持锁）→ `construct_renderer`（锁外）→
-    /// `complete_set_wallpaper`（持锁）。
-    ///
-    /// # 已知限制 (v41-W-006)
-    ///
-    /// 持有 `wallpaper_engine.lock().await` 期间调用 `construct_renderer`，
-    /// IPC 等待首帧（Web 类型 wp-proc 连接最长 8s）会阻塞其他命令
-    /// （pause/resume/set_volume）。
-    ///
-    /// **降级修复方案**（避免大重构引入新风险）：
-    /// 1. 文档化权衡：本方法保留为同步便利路径，调用方若对锁竞争敏感应改用
-    ///    三阶段 API（`prepare_set_wallpaper` / 锁外 `construct_renderer` /
-    ///    `complete_set_wallpaper`）。
-    /// 2. 缩短 IPC 超时：`web.rs::WP_PROC_CONNECT_RETRIES` 从 100 次缩减到 40 次
-    ///    （40 * 200ms = 8s 兜底），将持锁最坏时长从 20s 缩减到 8s。8s 在多数
-    ///    环境下足够 WebView2 冷启动（典型 5-15s 的下限），慢速环境下返回错误
-    ///    让用户重试，比 20s 阻塞所有命令更可接受。
-    pub fn set_wallpaper(
+    /// 调用者：共享切换编排的 `SwitchRoute::Native` 分支。
+    pub fn set_native_wallpaper_for_display(
         &mut self,
         display_id: &str,
         source: &WallpaperSource,
         wallpaper_type: WallpaperType,
         scaling_mode: ScalingMode,
     ) -> Result<(), MirrorStarError> {
-        tracing::info!(display_id, ?wallpaper_type, "设置壁纸");
-
-        // W04: 阶段 1 — 准备（关闭现有壁纸 + 获取配置快照 + 决定模式）
-        let pending = self.prepare_set_wallpaper(display_id, source, wallpaper_type)?;
-
-        // Native 模式：直接设置（无需 play()），在锁内完成
-        if pending.mode == WallpaperMode::Native {
-            if let WallpaperSource::File(path) = source {
-                tracing::info!(path = %path, "使用 Windows 原生 API 设置静态壁纸");
-                return self.set_native_wallpaper_internal(
-                    display_id,
-                    path,
-                    scaling_mode,
-                    source,
-                    wallpaper_type,
-                );
-            }
+        let WallpaperSource::File(path) = source else {
+            return Err(MirrorStarError::DesktopIntegration(
+                "原生壁纸仅支持本地文件".to_string(),
+            ));
+        };
+        tracing::info!(display_id, path = %path, "使用 Windows 原生 API 设置静态壁纸");
+        // 先关闭现有壁纸（旧 Native 清除系统壁纸 / 旧 WorkerW terminate 并清理登记），
+        // 与三阶段 prepare_set_wallpaper 的关闭语义一致。
+        if self.has_wallpaper(display_id) {
+            self.close_wallpaper(display_id)?;
         }
-
-        if let WallpaperSource::File(path) = source {
-            tracing::info!(path = %path, ?wallpaper_type, "准备加载 WorkerW 壁纸");
-        } else if let WallpaperSource::Url(url) = source {
-            tracing::info!(source = %url, "准备加载网页壁纸");
-        }
-
-        // W04: 阶段 2 — 创建并播放渲染器（仍持锁，便利方法）
-        // 注意：完整 W04 修复需要调用方在此处释放 engine 锁，锁外执行 play()。
-        // 当前保留便利方法以维持 API 兼容性，调用方可改用三阶段 API 实现锁外 play()。
-        let renderer = construct_renderer(
-            source,
-            wallpaper_type,
-            scaling_mode,
-            &pending.config,
-            pending.clear_native,
-        )?;
-
-        // W04: 阶段 3 — 嵌入并注册（在锁内）；旧 Native 壁纸延迟到嵌入后清除
-        self.complete_set_wallpaper(
-            renderer,
-            display_id,
-            source,
-            wallpaper_type,
-            pending.defer_clear_native,
-        )?;
-
-        Ok(())
+        self.set_native_wallpaper_internal(display_id, path, scaling_mode, source, wallpaper_type)
     }
 }
 

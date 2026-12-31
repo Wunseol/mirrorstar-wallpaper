@@ -18,7 +18,7 @@
 ### 1.1 现状缺口（已确认）
 
 - 应用**开机后不会自动恢复或更换任何壁纸**，WorkerW 壁纸画面不跨重启保留 → 空屏缺口。
-- 换壁纸路径：手动「设为壁纸」与轮换共用 `WallpaperEngine` 的**原子交换**编排（`prepare_atomic_swap` → `build_new_renderer` → `embed_atomic_into` → `wait_new_ready` → `commit_atomic_swap`），旧壁纸保持显示直到新壁纸首帧就绪；仅 Native 目标、Web 目标、纯净模式活跃与无旧窗时回退 `set_wallpaper` 三阶段（关旧 → 锁外创建渲染器 → 锁内嵌入 WorkerW 注册）。
+- 换壁纸路径：手动「设为壁纸」与轮换共用壳层 `wallpaper_switch::switch_wallpaper` 共享编排；WorkerW 默认走 `WallpaperEngine` 的**原子交换**（`prepare_atomic_swap` → `build_new_renderer` → `embed_atomic_into` → `wait_new_ready` → `commit_atomic_swap`），旧壁纸保持显示直到新壁纸首帧就绪；仅 Native 目标（走 core Native 窄入口 `set_native_wallpaper_for_display`）、Web 目标、纯净模式活跃与无旧窗时回退三阶段（关旧 → 锁外创建渲染器 → 锁内嵌入 WorkerW 注册）。
 - 现有配置层（`AppConfig`）无任何轮换概念；多屏排列（Arrangement）为三值 `Arrangement::{PerMonitor, AllSame, Span}`，且唯一来源为顶层 `AppConfig.arrangement`（DR-2 布局域，独立于轮换配置）。
 - 无任何调度 / 定时 / 随机 / 顺序机制。
 
@@ -155,8 +155,9 @@ enum Arrangement { PerMonitor, AllSame, Span }
 
 **编排切换迁移（DR-22）**：
 - `PerMonitor → AllSame/Span`：优先保留主屏单元；主屏无当前壁纸时回退取首个有当前壁纸的显示器单元，合并到 `all`。
-- `AllSame/Span → PerMonitor`：把 `all` 单元的 `current_wallpaper_id` / `active_pool` / `order_cursor` / `bag_remaining` / `enabled` 分发到**每个** live 显示器单元。
-- 切换时游标/袋失效重建，当前壁纸尽量保留。
+- `AllSame/Span → PerMonitor`：把 `all` 单元的 `current_wallpaper_id` / `active_pool` / `enabled` / `history` 分发到**每个** live 显示器单元，并失效采样器（清袋、游标锚定迁移后的 current，SD-19）。
+- `PerMonitor` 主屏切换（Windows 设为主显示器 / 拔掉主屏由系统提升）**不做单元状态迁移**：单元 key 是显示器 id，各屏独立持有自己的当前壁纸 / 池 / 游标；旧主屏状态覆盖新主屏单元会导致单元状态与各屏渲染器脱节。
+- 切换时游标/袋失效重建（不沿用旧单元残留采样），历史栈随单元迁移（排列切换后「上一张」仍可用），当前壁纸尽量保留；`scrub_unit_refs` 同步清理 `history` 中已删壁纸的悬空引用（SD-19）。
 - 排列切换（`rebuild_for_layout`）在按单元 apply 当前壁纸后，会对**全部活跃 WorkerW 渲染器**执行几何同步（复用 `worker_w::calculate_embed_coords` 的宿主相对坐标；Span = 宿主全尺寸，AllSame/PerMonitor = 显示器矩形减宿主原点），即使壁纸来源/缩放相同（`same_target` 短路）也必须重新定位；同时更新 `active_wallpapers` 的 `Arrangement`，保证 Explorer 重启/桌面自愈按新排列回嵌。
 - 排列切换完成后调度器发出 `units-changed`，显示器拓扑变化发出 `displays-changed`；UI 收到后重拉 `get_unit_states`，状态栏“单元=”只统计当前排列 live 单元（不含历史孤儿单元）。
 
@@ -198,17 +199,25 @@ enum Arrangement { PerMonitor, AllSame, Span }
 ```
 主循环
   loop {
-    每次醒来重读 AppConfig；编排变化 → engine.set_arrangement + rebuild_for_layout
-    reconcile_and_align → 启动对账（引用清理）
+    每次醒来重读 AppConfig；**【SD-17】pure_mode::is_active() 时布局冻结**：不推进
+      applied_arrangement / 不 reconcile / 不 rebuild（避免关闭已摘出的置顶窗口），
+      退出模式唤醒后按最新配置与拓扑补做
+    否则：编排变化 → engine.set_arrangement
+    记录布局形状签名（主屏 + 单元→显示器集合）→ reconcile_and_align（启动对账 / 引用清理）
+    编排变化 或 布局形状变化（主屏切换 / 单元分配变化）或 pending_layout_rebuild → rebuild_for_layout + units-changed
+    若有待补位标记（Wake / PoolApply / 拓扑变化）→ current 为空的 live 单元立即从生效池补位
     若 pure_mode::is_active() 或 pause_reasons 非空 → 不安排定时轮换（持帧）
     否则保留未到期 timer（sleep_until 无漂移），无则 now + interval
     select! {
       定时到点 → 执行前重读暂停/纯模式，仍抑制则跳过本轮；否则 rotate_all()
-      wake.notified() → 失效重建全部采样器（DR-23）+ 重算 deadline
+      wake_rx.recv() → 合并排队通知，失效重建全部采样器（DR-23，按当前 layout）+ 重算 deadline（SD-20 缓冲不丢失）
       manual_rx → 目标单元 next（暂停不抑制；纯模式内跳过）
       pool_apply_rx → 切池后立即按新池换一张（池 1 张也应用；纯模式内跳过）
-      display_check.tick()（3s）→ 显示器 id 集合真变化时 emit displays-changed
-                                 + 重新对账 + rebuild_for_layout
+      display_check.tick()（3s）→ 失效显示器缓存后比较拓扑快照（id / 分辨率 / 位置 / DPI / 主屏）
+         空枚举快照（EnumDisplayMonitors 瞬时失败）→ 视为无效跳过本轮（SD-28，保留已知拓扑）
+         纯净模式内 → 仅记录拓扑 / emit displays-changed 并置 pending_layout_rebuild（SD-17）
+         真变化 → 失效 SCREEN_SIZE 缓存 + emit displays-changed + 重新对账
+                  + rebuild_for_layout + units-changed + 标记待补位
     }
   }
 execute_unit(unit):
@@ -239,11 +248,12 @@ execute_unit(unit):
 | 手动下一张 | 事件 | 托盘 / UI 触发，作用于当前/主单元；不受暂停限制（DR-9）；纯模式内跳过 |
 | 切换活跃池 | 事件 | `pool_apply_tx` 请求按新池立即换一张（池内仅 1 张也应用；纯模式内跳过） |
 | 暂停位图变化 | 事件 | pause_reasons 清空（resume_all_fast 后）→ 唤醒调度器重算 deadline（DR-38） |
-| 显示器变化 | 轮询 | 每 3s 比较显示器 id 集合；真变化时 emit `displays-changed` + 重新对账 + 按新布局重建 |
+| 显示器变化 | 轮询 | 每 3s 比较显示器拓扑快照（id / 分辨率 / 位置 / DPI / 主屏）；**空枚举快照视为无效跳过本轮**（SD-28：不得当作"全部拔出"触发空布局 / 关闭全部渲染器 / 全量重建）；真变化时失效显示器与分辨率缓存 + emit `displays-changed` + 重新对账 + 按新布局重建 + emit `units-changed`；**纯净模式内只记录拓扑 / 通知 UI 并置 `pending_layout_rebuild`，不重建（SD-17），退出模式后补做** |
+| 壁纸库增删 | 事件 | `add_wallpaper` / `remove_wallpaper` 成功后 `wake`：失效重建采样器（新图立即进候选）；删除当前壁纸后 reconcile 清理 current，仅对**因删除被清空 current 的 live 单元**在「轮换启用 + 单元启用」（DR-21 同口径）时立即从生效池补位（轮换关闭保持空态，不误伤从未设图的空单元） |
 
 **双触发源处理（DR-13）**：唤醒事件到达时丢弃未完成的定时等待（`select!` 抢先），只重算 deadline，不产生"sleep 过期 + 唤醒事件"两次换图。
 
-**唤醒信号源（实现要点）**：`SchedulerHandle` 持有 `wake: Arc<tokio::sync::Notify>`、`manual_tx: UnboundedSender<Option<String>>` 与 `pool_apply_tx: UnboundedSender<String>`（tokio mpsc）。睡眠/休眠恢复、暂停位图清空、config / 池成员 / 编排 / 纯模式退出等变化由各回调调用 `wake.notify_waiters()`（Win32 回调路径经 `SHARED_SCHEDULER` 取句柄）；手动「下一张」经 `manual_tx` 投递目标单元 key；切换活跃池经 `pool_apply_tx`（有缓冲，避免主循环忙碌时 `Notify` 丢失请求）。主循环 `select!` 同时等待 `wake.notified()`、`manual_rx.recv()`、`pool_apply_rx.recv()`、定时 sleep 与 3 秒显示器轮询。显示器变化另由调度器每 3 秒轮询 id 集合（Windows message-only 窗口收不到 `WM_DISPLAYCHANGE` 广播）。开机解析在调度器任务启动阶段完成（`apply_boot` 一次），不存在"事件先于调度器初始化"的丢失问题。
+**唤醒信号源（实现要点）**：`SchedulerHandle` 持有 `wake: Arc<SchedulerWake>`（SD-20：单消费者无界通道，对外保留 `notify_waiters()` 同名 API）、`manual_tx: UnboundedSender<Option<String>>` 与 `pool_apply_tx: UnboundedSender<String>`（tokio mpsc）。睡眠/休眠恢复、暂停位图清空、config / 池成员 / 编排 / 壁纸增删 / 纯模式退出等变化由各回调调用 `wake.notify_waiters()`（Win32 回调路径经 `SHARED_SCHEDULER` 取句柄）；通知入队即保留，主循环忙碌（`rotate_all` / `rebuild_for_layout`）期间不会丢失，`Why::Wake` 合并排队通知后按当前布局失效采样器并重算 deadline。手动「下一张」经 `manual_tx` 投递目标单元 key；切换活跃池经 `pool_apply_tx`。主循环 `select!` 同时等待 `wake_rx.recv()`、`manual_rx.recv()`、`pool_apply_rx.recv()`、定时 sleep 与 3 秒显示器轮询。显示器变化另由调度器每 3 秒轮询拓扑快照（Windows message-only 窗口收不到 `WM_DISPLAYCHANGE` 广播）。开机解析在调度器任务启动阶段完成（`apply_boot` 一次），不存在"事件先于调度器初始化"的丢失问题。
 
 ---
 
@@ -315,7 +325,7 @@ C 优于 A（不需预知、不长期双持）、优于 B（无需重构 prepare
 #### 运行时序
 
 ```
-prepare_atomic_swap(display_id, source, type)          [引擎锁内, 廉价]
+prepare_atomic_swap(display_id)                        [引擎锁内, 廉价]
   ├─ 快照 renderer_config / clear_native
   ├─ 记录当前 renderer id —— 旧壁纸不动（不 close/不 hide/不 pause、
   │   不离开槽位），继续播放盖住屏幕
@@ -521,8 +531,10 @@ resolve_boot(unit):
 | `arrangement` | 多屏排列迁移（§4.4）；变更时 `update_config` / `update_arrangement` / 热更新回调同步 `WallpaperEngine.arrangement`（阻塞获取 engine 锁，不复用“锁忙跳过”），并 `wake` 让调度器重建布局 |
 | `enabled`（全局/单元） | 立即参与/退出轮换 |
 | 池成员 / 重排 | 该单元 bag/cursor **整体失效重建**（DR-23，不做增量合并） |
-| `audio` / `video.speed` | `engine.set_playback_settings` 种入新建渲染器；运行态即时变更走 `apply_playback_setting` 广播既有渲染器 |
-| `scaling.modes` | `engine.seed_scaling_modes` 重新种入 per-display 缩放记忆 |
+| `audio` / `video.speed` | `engine.sync_playback_settings` 同步新建渲染器种子并仅广播变化字段到运行中渲染器（SD-15）；面板原子变更走 `apply_playback_setting` 广播既有渲染器并同步引擎种子（失败回滚配置与运行态） |
+| `scaling.modes` | `engine.sync_scaling_modes` 种入 per-display 缩放记忆并对生效模式变化的活跃显示器下发 `set_scaling_mode`（SD-25）；失败保留回滚后的实际模式；显示器拓扑变化 / 启动时清理已消失显示器的孤儿键（保留 `"all"`）并持久化 + 同步引擎记忆（SD-26），UI `displays-changed` 重拉完整设置快照 |
+| `gif` | 热重载与 `update_config` 一致调用 `set_gif_memory_strategy` 应用新策略 |
+| 顺序约定 | 热重载回调先在异步任务内完成引擎所有 seed（排列 / 缩放 / GIF / 播放 / 画质 / HDR），再 `wake.notify_waiters()`，避免重建早于 seed |
 | `on_boot` | 下次应用启动生效（唤醒不重新 boot） |
 
 **通知机制（实现要点）**：调度器不订阅独立配置通道，而是**每次醒来重读** `AppConfig`；"配置已应用"由 `SchedulerHandle.wake: Arc<tokio::sync::Notify>` 统一唤醒（`notify_waiters()`，与暂停位图变化 / 纯模式退出共用，见 §6），避免轮询。`update_config`（命令路径）与文件 watcher 回调均调用 `wake.notify_waiters()`；手动「下一张」经 `manual_tx`，切换活跃池经 `pool_apply_tx`。`update_config` 与调度器 deadline 计算的并发通过 engine 锁/调度器内部互斥串行化。
@@ -554,9 +566,9 @@ prev_wallpaper(key?)                                                  # 回退�
 ### 事件
 
 - 复用 `wallpaper-state-changed`（状态刷新）。
-- 新增 `wallpaper-rotated { key, wallpaper_id }`（DR-30），供 UI 高亮当前壁纸。
-- 显示器热插拔：`displays-changed`（3s 轮询，集合真变化才发射）。
-- 上述事件与其余壳侧事件共 15 个（含 `units-changed`），由 `ui_process::bridge::FORWARDED_EVENTS` 统一转发给 UI 子进程。
+- 新增 `wallpaper-rotated { key, wallpaper_id, source }`（DR-30 / SD-49），供 UI 高亮当前壁纸；`source` 取 `auto`（定时轮换 / 删除补位）/ `manual`（手动下一张 / 上一张 / 切池）/ `boot`（开机恢复 / 推进），UI 仅对 `auto` 弹「已自动切换壁纸」提示。
+- 显示器热插拔 / 拓扑变化：`displays-changed`（3s 轮询，拓扑快照真变化才发射；空枚举快照视为无效跳过本轮，SD-28）；主屏切换 / 单元分配变化另发 `units-changed`。
+- 上述事件与其余壳侧事件共 15 个（含 `units-changed`），由 `ui_process::bridge::FORWARDED_EVENTS` 统一转发给 UI 子进程；UI 对 `wallpaper-removed` 刷新播放态并重拉单元状态。`prev_wallpaper` 在纯净模式内跳过（返回 `None`）；`set_wallpaper` / `remove_wallpaper` 在纯净模式内拒绝。
 - AllSame 多屏会 emit N 个状态事件，UI 合并去重。
 
 ### UI 元素（原生 UI 子进程 `mirrorstar-ui`）
@@ -610,15 +622,15 @@ Tauri setup
 |---|---|
 | 采样算法（纯函数） | 顺序游标 id 锚定、洗牌袋不重复/袋空重洗、纯随机排除当前、Web 剔除、<2 空闲 |
 | 启动解析决策树 | on_boot × enabled × 池≥2 × current 已删 全组合；current 已删 + 轮换开 → 推进填充避免空屏（DR-21） |
-| 历史栈 / 上一张 | prev 消费即 pop、连续回退逐级、Busy 不吞历史、失败继续 pop、上限 100 |
+| 历史栈 / 上一张 | prev 消费即 pop、连续回退逐级、Busy 不吞历史、失败继续 pop、上限 100；prev 成功后重锚游标 / 清袋（SD-21） |
 | 暂停联动 | PauseReason 位图交互（FULLSCREEN/BATTERY/TRAY 叠加）、恢复后重计、新壁纸跟随暂停、纯模式抑制 |
 | skip-broken | apply 失败保持旧壁纸 + 游标推进 |
 | 池编辑一致性 | 增删/重排/换 active_pool 后 bag/cursor 失效重建 |
-| 编排迁移 | PerMonitor↔AllSame/Span 状态合并/分发 |
-| 删除一致性 | 从池/游标/袋/current 全清理 |
+| 编排迁移 | PerMonitor↔AllSame/Span 状态合并/分发（含 `history` 同步 + 迁移后采样器失效，SD-19） |
+| 删除一致性 | 从池/游标/袋/current/history 全清理（SD-19） |
 | 并发 | 手动 set 与轮换同时触发 → guard 串行化 |
-| 配置热重载 | 改 interval/order/arrangement 实时生效 |
-| 启动对账 | 孤儿 key / 引用已删壁纸或池的 current、active_pool、order_cursor、bag_remaining 清理与回退 |
+| 配置热重载 | 改 interval/order/arrangement 实时生效；防抖 / 内部保存窗口内事件延迟补做不丢失、内容未变跳过回调（SD-37） |
+| 启动对账 | 孤儿 key / 引用已删壁纸或池的 current、active_pool、order_cursor、bag_remaining、history 清理与回退 |
 | 切换中间态 | 自动轮换无壁纸窗口（原子交换，DR-33） |
 | AllSame 换图一致性 | N 次串行 swap 期间各屏短暂不一致为预期（不接受视为 bug） |
 | 首次运行 | 无 playback/池 → 默认全部池 + 不自动轮换 |

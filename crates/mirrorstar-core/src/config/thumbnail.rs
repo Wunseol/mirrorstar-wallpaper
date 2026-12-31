@@ -196,6 +196,16 @@ pub fn thumbnail_cache_path(file_path: &str) -> Option<PathBuf> {
     )
 }
 
+/// 返回源文件对应的缓存缩略图路径，且要求缓存文件存在并且不早于源文件修改时间
+/// （SD-48）。
+///
+/// UI 探测视频首帧磁盘缓存时使用：源文件被覆盖 / 重编码（mtime 更新）后旧缓存
+/// 不再命中，卡片回到类型图标并重新派发抽帧，避免陈旧缩略图永久残留。
+pub fn thumbnail_cache_path_if_fresh(file_path: &str) -> Option<PathBuf> {
+    let cache = thumbnail_cache_path(file_path)?;
+    cache_file_is_fresh(&cache, Path::new(file_path)).then_some(cache)
+}
+
 /// C-007 修复：mpv 抽帧临时目录 / 临时文件命名的并发唯一性计数器
 ///
 /// mpv 后端每次调用会创建唯一临时输出目录
@@ -624,7 +634,11 @@ pub fn boot_frame_cache_path(file_path: &str) -> Option<PathBuf> {
     Some(boot_frame_dir().join(boot_frame_name_from_path(Path::new(file_path))))
 }
 
-/// 路径比较用归一化：统一分隔符为 `/`、去掉末尾分隔符，Windows 上忽略大小写
+/// 路径比较用归一化：统一分隔符为 `/`、去掉末尾分隔符，Windows 上忽略大小写。
+///
+/// 与 `config/manager.rs::normalize_path_key` 的语义差异（Task 3.2）：后者用于库条目
+/// 路径匹配（始终小写、分隔符统一为 `\`、不裁剪尾部）；本函数仅用于开机首帧路径的
+/// 父目录比较（统一 `/`、裁剪末尾 `/`、仅 Windows 忽略大小写），两者不可互换。
 fn normalize_path_for_compare(path: &Path) -> String {
     let unified = path.to_string_lossy().replace('\\', "/");
     let trimmed = unified.trim_end_matches('/');
@@ -737,11 +751,11 @@ fn try_acquire_boot_frame_inflight(key: &str) -> Option<BootFrameInflightGuard> 
     })
 }
 
-/// 判断缓存是否可复用：目标存在且不早于源文件修改时间
+/// 判断缓存是否可复用：目标存在且不早于源文件修改时间（开机首帧与缩略图共用）
 ///
 /// 源文件元数据不可用时（如测试用的 lavfi 输入）按缓存有效处理：无法判断新鲜度时
 /// 复用已有缓存，比重复启动 mpv 更合适。
-fn boot_frame_cache_is_fresh(cache: &Path, source: &Path) -> bool {
+fn cache_file_is_fresh(cache: &Path, source: &Path) -> bool {
     let Ok(cache_meta) = std::fs::metadata(cache) else {
         return false;
     };
@@ -795,13 +809,13 @@ fn generate_boot_frame_in(file_path: &str, output_dir: &Path) -> Result<String, 
     let target = output_dir.join(boot_frame_name_from_path(source));
 
     // 缓存命中直接复用，避免开机场景重复启动 mpv
-    if boot_frame_cache_is_fresh(&target, source) {
+    if cache_file_is_fresh(&target, source) {
         return Ok(target.to_string_lossy().into_owned());
     }
 
     // 进程内并发去重：同源已在生成时，若已落盘则复用，否则返回可忽略的错误
     let Some(_inflight) = try_acquire_boot_frame_inflight(file_path) else {
-        if boot_frame_cache_is_fresh(&target, source) {
+        if cache_file_is_fresh(&target, source) {
             return Ok(target.to_string_lossy().into_owned());
         }
         return Err(MirrorStarError::ImageDecode(format!(
@@ -812,7 +826,7 @@ fn generate_boot_frame_in(file_path: &str, output_dir: &Path) -> Result<String, 
 
     // 二次校验缓存新鲜度：登记成功到开始抽帧之间，前一个生产者可能已落盘并释放
     // in-flight 标记，此时直接复用其产物，避免重复启动 mpv。
-    if boot_frame_cache_is_fresh(&target, source) {
+    if cache_file_is_fresh(&target, source) {
         return Ok(target.to_string_lossy().into_owned());
     }
 
@@ -1649,6 +1663,49 @@ mod tests {
     // ── thumbnail_cache_path ──────────────────────────────────────────────────
 
     #[test]
+    fn sd48_cache_file_freshness_compares_mtime() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join(format!(
+            "mirrorstar_thumb_fresh_{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("src.mp4");
+        let cache = dir.join("thumb.jpg");
+        std::fs::write(&source, b"src").unwrap();
+        std::fs::write(&cache, b"cache").unwrap();
+        let now = SystemTime::now();
+        // 缓存比源新 → 有效
+        std::fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(10))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
+        assert!(cache_file_is_fresh(&cache, &source));
+        // 源被覆盖（更新）→ 缓存失效
+        std::fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(now + Duration::from_secs(10))
+            .unwrap();
+        assert!(!cache_file_is_fresh(&cache, &source));
+        // 缓存不存在 → 失效
+        assert!(!cache_file_is_fresh(&dir.join("missing.jpg"), &source));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn thumbnail_cache_path_stable_for_same_path() {
         let p1 = thumbnail_cache_path("/wallpapers/foo.jpg");
         let p2 = thumbnail_cache_path("/wallpapers/foo.jpg");
@@ -1756,6 +1813,35 @@ mod tests {
         ));
         // 无父目录的相对文件名
         assert!(!is_boot_frame_path_in(dir, "boot_0123456789abcdef.jpg"));
+    }
+
+    #[test]
+    fn normalize_path_for_compare_unifies_separators_and_trims_trailing_slash() {
+        let a = normalize_path_for_compare(Path::new(r"C:\Data\boot_frames\"));
+        let b = normalize_path_for_compare(Path::new("c:/data/boot_frames"));
+        if cfg!(windows) {
+            assert_eq!(a, "c:/data/boot_frames");
+            assert_eq!(a, b, "Windows 上大小写 / 分隔符 / 末尾斜杠应归一化一致");
+        } else {
+            assert_eq!(a, "C:/Data/boot_frames");
+            assert_ne!(a, b, "非 Windows 保留大小写");
+        }
+        assert!(!a.ends_with('/'), "比较键不保留末尾分隔符");
+    }
+
+    #[test]
+    fn normalize_path_keys_keep_distinct_documented_semantics() {
+        // Task 3.2：两个归一化函数用途不同，此处锁定关键差异防止被误合并。
+        assert_eq!(
+            crate::config::normalize_path_key("C:/Data/boot_frames/"),
+            "c:\\data\\boot_frames\\",
+            "库条目路径键：始终小写 + 反斜杠 + 不裁剪尾部"
+        );
+        let compare = normalize_path_for_compare(Path::new("C:/Data/boot_frames/"));
+        assert!(
+            compare.contains('/') && !compare.ends_with('/'),
+            "开机首帧比较键：正斜杠 + 裁剪末尾，实际: {compare}"
+        );
     }
 
     #[test]

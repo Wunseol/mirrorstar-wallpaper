@@ -364,6 +364,23 @@ impl VolumeControl {
     where
         F: Fn(IAudioSessionControl2) -> Result<R, crate::MirrorStarError>,
     {
+        // SD-33：默认音频设备切换后，缓存的会话指针仍绑定旧端点上的会话，首次尝试
+        // 可能"成功"但作用在已失效 / 旧设备的会话上（新设备音量不随动）。因此收到
+        // 设备变更通知后不再等首次失败：先无条件刷新会话管理器并清空会话缓存，
+        // 再执行本次操作（下方 A-001 失败重试逻辑保持不变）。
+        if self.device_changed.swap(false, Ordering::SeqCst) {
+            match self.refresh_session_manager() {
+                Ok(()) => tracing::info!(
+                    pid,
+                    "默认音频设备已变更：刷新会话管理器与缓存后再执行音量操作"
+                ),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    pid,
+                    "默认音频设备已变更但刷新会话管理器失败，按常规路径重试"
+                ),
+            }
+        }
         let mut first_attempted = 0usize;
         let first_attempt = self.with_session_once(pid, &f, &mut first_attempted);
         if first_attempt.is_ok() {
@@ -1528,6 +1545,22 @@ mod tests {
         assert!(
             !vc.session_cache.borrow().contains_key(&dead_pid),
             "失败路径清理后 session_cache 不应包含失效 PID"
+        );
+    }
+
+    #[test]
+    fn test_device_changed_flag_consumed_before_first_session_attempt() {
+        // SD-33：with_session 一进入（首次尝试之前）即消费 device_changed 并在置位时
+        // 无条件刷新会话管理器 / 清空缓存，避免旧端点缓存会话"成功但无效"导致新设备
+        // 音量不随动。用降级实例验证标志被无条件消费且不 panic。
+        let vc = VolumeControl::new_disabled();
+        vc.device_changed.store(true, Ordering::SeqCst);
+        let result: Result<(), crate::MirrorStarError> =
+            vc.with_session(u32::MAX, |_control| Ok(()));
+        let _ = result; // 无 COM / 无会话环境下结果不做强约束
+        assert!(
+            !vc.device_changed.load(Ordering::SeqCst),
+            "SD-33: with_session 应在首次尝试前消费 device_changed 标志"
         );
     }
 

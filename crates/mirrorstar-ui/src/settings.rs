@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 
 use mirrorstar_core::config::settings::{Arrangement, FullscreenAction, Order, VideoQuality};
 use mirrorstar_core::config::DisplayInfo;
+use mirrorstar_core::ui_proto::events;
 use mirrorstar_core::wallpaper::{ScalingMode, WallpaperState};
 use serde_json::Value;
 
@@ -309,6 +310,53 @@ pub fn merge_json(base: &mut Value, patch: &Value) {
     }
 }
 
+/// 配置快照三方合并（SD-39）：`base` = 上次权威快照、`local` = 当前含本地乐观改动、
+/// `remote` = 本次 `get_config` 回包。
+///
+/// 规则：`remote` 相对 `base` **未变化**的字段保留 `local`（在途 / 尚未被权威快照
+/// 确认的乐观提交不会被陈旧回包覆盖）；`remote` 发生变化的字段以 `remote` 为准
+/// （确认本地提交或外部热重载）。逐层递归到字段级，互不干扰。
+pub fn merge_config_snapshot(base: &Value, local: &Value, remote: &Value) -> Value {
+    merge_config_snapshot_opt(Some(base), Some(local), Some(remote)).unwrap_or(Value::Null)
+}
+
+fn merge_config_snapshot_opt(
+    base: Option<&Value>,
+    local: Option<&Value>,
+    remote: Option<&Value>,
+) -> Option<Value> {
+    // 权威快照未变化 → 保留本地（含乐观改动）。
+    if base == remote {
+        return local.cloned();
+    }
+    match (base, local, remote) {
+        (
+            Some(Value::Object(base_map)),
+            Some(Value::Object(local_map)),
+            Some(Value::Object(remote_map)),
+        ) => {
+            let mut keys: Vec<&String> = remote_map.keys().chain(local_map.keys()).collect();
+            keys.extend(base_map.keys());
+            keys.sort_unstable();
+            keys.dedup();
+            let mut out = serde_json::Map::new();
+            for key in keys {
+                if let Some(v) = merge_config_snapshot_opt(
+                    base_map.get(key),
+                    local_map.get(key),
+                    remote_map.get(key),
+                ) {
+                    out.insert(key.clone(), v);
+                }
+            }
+            Some(Value::Object(out))
+        }
+        // 标量 / 数组 / 类型变化：权威回包胜出。
+        (_, _, Some(remote_value)) => Some(remote_value.clone()),
+        (_, _, None) => None,
+    }
+}
+
 // ── 串行化写回队列 ────────────────────────────────────────────────────────────
 
 /// "一次只允许一条在途、其余 FIFO 排队"的写回队列。
@@ -503,7 +551,7 @@ pub struct Toast {
 /// `main` 侧单独处理，不在此列）。文案与旧前端 `main.ts` 保持一致。
 pub fn event_toast(event: &str, data: &Value) -> Option<Toast> {
     match event {
-        "wallpaper-loading" => data
+        events::WALLPAPER_LOADING => data
             .get("message")
             .and_then(Value::as_str)
             .filter(|m| !m.is_empty())
@@ -511,11 +559,11 @@ pub fn event_toast(event: &str, data: &Value) -> Option<Toast> {
                 level: TOAST_INFO,
                 text: m.to_string(),
             }),
-        "wallpaper-gif-oversized" => Some(Toast {
+        events::WALLPAPER_GIF_OVERSIZED => Some(Toast {
             level: TOAST_WARNING,
             text: "GIF 分辨率过高，播放可能不流畅".to_string(),
         }),
-        "wallpaper-thumbnail-failed" => {
+        events::WALLPAPER_THUMBNAIL_FAILED => {
             data.get("file_path")
                 .and_then(Value::as_str)
                 .map(|path| Toast {
@@ -523,7 +571,7 @@ pub fn event_toast(event: &str, data: &Value) -> Option<Toast> {
                     text: format!("缩略图生成失败：{}", file_name(path)),
                 })
         }
-        "wallpaper-source-missing" => {
+        events::WALLPAPER_SOURCE_MISSING => {
             data.get("file_path")
                 .and_then(Value::as_str)
                 .map(|path| Toast {
@@ -531,7 +579,7 @@ pub fn event_toast(event: &str, data: &Value) -> Option<Toast> {
                     text: format!("源文件缺失：{}", file_name(path)),
                 })
         }
-        "config-load-error" => Some(Toast {
+        events::CONFIG_LOAD_ERROR => Some(Toast {
             level: TOAST_ERROR,
             text: data
                 .as_str()
@@ -539,7 +587,7 @@ pub fn event_toast(event: &str, data: &Value) -> Option<Toast> {
                 .unwrap_or("配置加载失败，使用默认配置")
                 .to_string(),
         }),
-        "audio-disabled" => Some(Toast {
+        events::AUDIO_DISABLED => Some(Toast {
             level: TOAST_INFO,
             text: "未检测到音频设备，视频壁纸将无声播放".to_string(),
         }),
@@ -675,6 +723,37 @@ mod tests {
         // 新键插入
         merge_json(&mut base, &json!({ "video": { "speed": 1.5 } }));
         assert_eq!(base["video"]["speed"], 1.5);
+    }
+
+    #[test]
+    fn merge_config_snapshot_preserves_local_when_remote_unchanged() {
+        let base = json!({
+            "pause": { "pause_on_battery": false, "fullscreen_action": "pause" },
+            "video": { "quality": "high" },
+        });
+        let local = json!({
+            "pause": { "pause_on_battery": true, "fullscreen_action": "pause" },
+            "video": { "quality": "high" },
+        });
+        // 陈旧回包（与 base 相同）→ 本地乐观改动保留
+        assert_eq!(merge_config_snapshot(&base, &local, &base), local);
+        // 新回包只确认了另一字段变化 → 该字段跟随权威，乐观字段保留
+        let remote = json!({
+            "pause": { "pause_on_battery": false, "fullscreen_action": "terminate" },
+            "video": { "quality": "high" },
+        });
+        let merged = merge_config_snapshot(&base, &local, &remote);
+        assert_eq!(merged["pause"]["pause_on_battery"], true);
+        assert_eq!(merged["pause"]["fullscreen_action"], "terminate");
+        // 新回包确认了本地字段（值一致）→ 以权威为准（结果相同）
+        let remote_confirm = json!({
+            "pause": { "pause_on_battery": true, "fullscreen_action": "pause" },
+            "video": { "quality": "high" },
+        });
+        assert_eq!(
+            merge_config_snapshot(&base, &local, &remote_confirm),
+            remote_confirm
+        );
     }
 
     #[test]

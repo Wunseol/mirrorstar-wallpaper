@@ -1,6 +1,7 @@
 use crate::state::{
     SHARED_APP_HANDLE, WORKERW_CHECK_NOTIFY, WORKERW_CHECK_RUNNING, WORKERW_CHECK_TASK,
 };
+use mirrorstar_core::ui_proto::events as ui_events;
 use mirrorstar_core::WallpaperEngine;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -150,7 +151,7 @@ fn emit_desktop_status(ok: bool, error: Option<String>) {
         return;
     };
     let payload = DesktopStatusPayload { ok, error };
-    if let Err(e) = app_handle.emit("desktop-status-changed", payload) {
+    if let Err(e) = app_handle.emit(ui_events::DESKTOP_STATUS_CHANGED, payload) {
         tracing::warn!(
             error = %e,
             "emit desktop-status-changed 失败：前端 UI 可能不刷新"

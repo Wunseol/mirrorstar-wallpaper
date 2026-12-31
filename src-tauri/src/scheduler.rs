@@ -38,7 +38,7 @@
 //! guard、同目标短路与 Busy 语义均由共享编排统一处理。失败保持旧壁纸、游标已
 //! 推进跳过（DR-19）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -50,19 +50,66 @@ use mirrorstar_core::scheduler::{
     filter_candidates, invalidate_sampler, resolve_boot, sample_next, BootDecision, PoolEntry,
     SamplerState,
 };
+use mirrorstar_core::ui_proto::events as ui_events;
 use mirrorstar_core::{
     AppConfig, Arrangement, ConfigManager, DesktopIntegrator, MirrorStarError, ScalingMode,
     WallpaperEngine, WallpaperSource, WallpaperType,
 };
 use tauri::Emitter;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::Notify;
+
+/// `wallpaper-rotated` 事件来源（SD-49）：UI 仅对自动轮换弹「已自动切换壁纸」，
+/// 手动操作 / 开机恢复不弹该提示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RotateSource {
+    /// 定时 / 删除补位等自动轮换
+    Auto,
+    /// 手动下一张 / 上一张 / 切换活跃池
+    Manual,
+    /// 开机恢复 / 开机推进
+    Boot,
+}
+
+impl RotateSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            RotateSource::Auto => "auto",
+            RotateSource::Manual => "manual",
+            RotateSource::Boot => "boot",
+        }
+    }
+}
 
 /// `wallpaper-rotated` 事件负载（DR-30）。
 #[derive(serde::Serialize, Clone)]
 pub struct RotatedPayload {
     pub key: String,
     pub wallpaper_id: String,
+    /// 事件来源（SD-49）：`auto` / `manual` / `boot`
+    pub source: &'static str,
+}
+
+/// 调度器唤醒信号（SD-20）：单消费者无界通道，通知带缓冲、不丢失。
+///
+/// 原实现为 `Arc<tokio::sync::Notify>`：`notify_waiters()` 不保存许可，主循环忙碌
+///（`rotate_all` / `rebuild_for_layout` 等数秒）期间发出的唤醒会直接丢失，导致新
+/// 配置 / 池变更本轮不生效、采样器未失效。改为 unbounded mpsc：通知入队即被保留，
+/// 主循环在 `select!` 中接收并在 `Why::Wake` 合并处理后回顶部重读配置。
+/// 对外保留同名 `notify_waiters()`，所有调用点无需修改。
+pub struct SchedulerWake {
+    tx: UnboundedSender<()>,
+}
+
+impl SchedulerWake {
+    fn new() -> (Self, UnboundedReceiver<()>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self { tx }, rx)
+    }
+
+    /// 发送一次唤醒（无界通道 `send` 仅接收端关闭时失败——调度器任务退出后——静默忽略）。
+    pub fn notify_waiters(&self) {
+        let _ = self.tx.send(());
+    }
 }
 
 /// 调度器共享句柄（命令层 / 托盘 / setup 与调度器任务之间通信的唯一入口）。
@@ -77,10 +124,10 @@ pub struct SchedulerHandle {
     ///
     /// 与 `manual_tx` 分开：切池要求「按新池立即生效」，而池内仅 1 张时
     /// `sample_next` 会返回 `None`（池 <2 不参与轮换），无法复用"下一张"路径。
-    /// 通道有缓冲，避免 `Notify` 在主循环忙碌时丢失请求。
+    /// 通道有缓冲，避免主循环忙碌时丢失请求。
     pub pool_apply_tx: UnboundedSender<String>,
-    /// 唤醒信号：config / 暂停 / 池成员 / 编排变化 → `notify_waiters()`。
-    pub wake: Arc<Notify>,
+    /// 唤醒信号：config / 暂停 / 池成员 / 编排变化 → `notify_waiters()`（SD-20 缓冲不丢失）。
+    pub wake: Arc<SchedulerWake>,
 
     config_manager: Arc<ConfigManager>,
     engine: Arc<tokio::sync::Mutex<WallpaperEngine>>,
@@ -89,6 +136,8 @@ pub struct SchedulerHandle {
     manual_rx: Mutex<Option<UnboundedReceiver<Option<String>>>>,
     /// 活跃池"立即换图"接收端，由 `start()` 取出交给主循环任务。
     pool_apply_rx: Mutex<Option<UnboundedReceiver<String>>>,
+    /// 唤醒信号接收端，由 `start()` 取出交给主循环任务。
+    wake_rx: Mutex<Option<UnboundedReceiver<()>>>,
 }
 
 impl SchedulerHandle {
@@ -102,17 +151,19 @@ impl SchedulerHandle {
         let playback = Arc::new(Mutex::new(store.load()));
         let (manual_tx, manual_rx) = mpsc::unbounded_channel();
         let (pool_apply_tx, pool_apply_rx) = mpsc::unbounded_channel();
+        let (wake, wake_rx) = SchedulerWake::new();
         Arc::new(Self {
             playback,
             store,
             manual_tx,
             pool_apply_tx,
-            wake: Arc::new(Notify::new()),
+            wake: Arc::new(wake),
             config_manager,
             engine,
             desktop,
             manual_rx: Mutex::new(Some(manual_rx)),
             pool_apply_rx: Mutex::new(Some(pool_apply_rx)),
+            wake_rx: Mutex::new(Some(wake_rx)),
         })
     }
 
@@ -138,7 +189,14 @@ impl SchedulerHandle {
                     return;
                 }
             };
-            run_loop(handle, app, manual_rx, pool_apply_rx).await;
+            let wake_rx = match handle.wake_rx.lock().map(|mut r| r.take()) {
+                Ok(Some(rx)) => rx,
+                _ => {
+                    tracing::error!("调度器：唤醒通道接收端已被取走或锁中毒，跳过主循环");
+                    return;
+                }
+            };
+            run_loop(handle, app, manual_rx, pool_apply_rx, wake_rx).await;
         });
     }
 
@@ -204,11 +262,26 @@ impl SchedulerHandle {
     ///
     /// 不写历史栈——保持既有「上一张」语义不变；写后立即落盘。
     pub fn note_manual_set(&self, key: &str, wallpaper_id: &str) {
+        let in_active_pool = self.active_pool_contains(key, wallpaper_id);
         {
             let mut play = self.playback.lock().unwrap_or_else(|e| e.into_inner());
-            apply_manual_anchor(&mut play, key, wallpaper_id);
+            apply_manual_anchor(&mut play, key, wallpaper_id, in_active_pool);
         }
         self.flush_playback();
+    }
+
+    /// `wallpaper_id` 是否属于 `key` 单元当前生效池的候选（SD-40 / DR-23）。
+    ///
+    /// 显式池按 `member_ids`，隐式池（`active_pool = None`）按隐式「全部」池
+    /// （壁纸库全部条目）；未知单元按隐式池处理。
+    fn active_pool_contains(&self, key: &str, wallpaper_id: &str) -> bool {
+        let active_pool = {
+            let play = self.playback.lock().unwrap_or_else(|e| e.into_inner());
+            play.units.get(key).and_then(|u| u.active_pool.clone())
+        };
+        build_pool_entries(&self.config_manager, active_pool.as_deref())
+            .iter()
+            .any(|e| e.id == wallpaper_id)
     }
 
     // ── 上一张（prev_wallpaper，边界表 1/3/4/5/6/7/8/9/10/11/12） ─────────
@@ -226,6 +299,15 @@ impl SchedulerHandle {
     /// 真实 Wry App（或 tauri::test::mock_app）会单态化 Builder::build 海量代码，
     /// 触发 rustc 1.98 LLVM 优化 ICE（write.rs:847）且产物加载即崩 0xc0000139。
     pub async fn prev_wallpaper(&self, key: &str, app: &tauri::AppHandle) -> Option<String> {
+        // SD-09：纯净壁纸模式门控（与下一张 / 切池立即换图一致）。模式内壁纸窗口
+        // 已摘出置顶，prev 走 Legacy 路由会关闭并重建渲染器，破坏置顶 / 回嵌契约。
+        if mirrorstar_core::pure_mode::is_active() {
+            tracing::info!(
+                key,
+                "纯净壁纸模式运行中，跳过手动『上一张壁纸』（模式内画面与置顶状态保持）"
+            );
+            return None;
+        }
         // 布局平面与调度器主循环一致：配置编排 + 真实显示器枚举 → layout::plan。
         let plane = {
             let arrangement = self.config_manager.get_config().arrangement;
@@ -249,7 +331,15 @@ impl SchedulerHandle {
             }
         })
         .await?;
-        emit_rotated(app, key, &target);
+        // SD-21：prev 成功后同步重锚（游标 = 目标、清袋）。否则游标仍停留在离开的
+        // 旧 current 上，随后「下一张」会从旧位置继续（顺序循环 C → 上一张 B → 下一张
+        // 得到 A 而非 C）。历史栈不改动（已由 pop 消费）。
+        {
+            let in_active_pool = self.active_pool_contains(key, &target);
+            let mut play = self.playback.lock().unwrap_or_else(|e| e.into_inner());
+            apply_manual_anchor(&mut play, key, &target, in_active_pool);
+        }
+        emit_rotated(app, key, &target, RotateSource::Manual);
         self.flush_playback();
         Some(target)
     }
@@ -329,19 +419,24 @@ fn set_layout_units_enabled(play: &mut PlaybackState, keys: &[String]) {
 /// 手动「设为壁纸」成功后同步单元状态的纯逻辑（供 [`SchedulerHandle::note_manual_set`]
 /// 调用，可独立单测——无需构造 Tauri App / [`SchedulerHandle`]）。
 ///
-/// 把 `key` 单元的当前壁纸置为 `wallpaper_id`，并清空洗牌袋、把顺序游标锚定到该壁纸
-/// （与 [`invalidate_sampler`] 在 `current_id = Some(wallpaper_id)` 下的语义一致，DR-23）。
+/// 把 `key` 单元的当前壁纸置为 `wallpaper_id`，并清空洗牌袋。
+///
+/// SD-40 / DR-23：仅当 `in_active_pool`（目标属于该单元当前池候选）时把顺序游标锚定到
+/// `wallpaper_id`；池外壁纸只更新当前壁纸并清袋，**游标保持不动**（否则游标指向池外
+/// id，下一次顺序采样会被当作「游标失效」前跳到池首，破坏既有顺序）。
 /// 不改动历史栈——保持既有「上一张」语义不变（DR-5 锚点）。
-fn apply_manual_anchor(play: &mut PlaybackState, key: &str, wallpaper_id: &str) {
+fn apply_manual_anchor(
+    play: &mut PlaybackState,
+    key: &str,
+    wallpaper_id: &str,
+    in_active_pool: bool,
+) {
     let unit = play.ensure_unit(key.to_string());
     unit.current_wallpaper_id = Some(wallpaper_id.to_string());
-    let mut sampler = SamplerState {
-        order_cursor: unit.order_cursor.clone(),
-        bag_remaining: unit.bag_remaining.clone(),
-    };
-    invalidate_sampler(&mut sampler, Some(wallpaper_id));
-    unit.order_cursor = sampler.order_cursor;
-    unit.bag_remaining = sampler.bag_remaining;
+    unit.bag_remaining.clear();
+    if in_active_pool {
+        unit.order_cursor = Some(wallpaper_id.to_string());
+    }
 }
 
 // ── 布局：消费 mirrorstar_core::layout 的 LayoutPlane（多屏排列布局域）────────
@@ -397,11 +492,12 @@ async fn run_loop(
     app: tauri::AppHandle,
     mut manual_rx: UnboundedReceiver<Option<String>>,
     mut pool_apply_rx: UnboundedReceiver<String>,
+    mut wake_rx: UnboundedReceiver<()>,
 ) {
     // 启动阶段：读配置 + 对账 + 对齐单元 + 开机解析一次（设计 §16）。
     let cfg = handle.config_manager.get_config();
     let mut layout = LayoutPlane::default();
-    reconcile_and_align(&handle, cfg.arrangement, &mut layout);
+    let _ = reconcile_and_align(&handle, cfg.arrangement, &mut layout);
     invalidate_all_samplers(&handle, &layout);
     // 引擎构造默认 per_monitor；boot / 轮换会快照 renderer_config 读引擎内部
     // arrangement，此处先同步顶层配置，避免 Span / AllSame 几何错位（P0-2）。
@@ -418,35 +514,65 @@ async fn run_loop(
 
     let mut next_rotation: Option<Instant> = None;
 
-    // 显示器热插拔检测：以启动时枚举结果初始化"已知集合"，避免首个 tick
-    // 误报为变化；此后每 3 秒轮询一次（Windows 侧消息窗口为 message-only 窗口，收不到
-    // WM_DISPLAYCHANGE 广播，故用轮询）。错过 tick 直接跳过，不补跑。
-    let mut known_display_ids: Vec<String> = display_ids(&enumerate_displays(&handle));
+    // 显示器热插拔 / 拓扑变化检测（SD-10）：以启动时枚举结果初始化"已知快照"，
+    // 快照纳入 id + 分辨率 + 位置 + DPI + 主屏标记；此后每 3 秒轮询一次（Windows 侧
+    // 消息窗口为 message-only 窗口，收不到 WM_DISPLAYCHANGE 广播，故用轮询）。
+    // 错过 tick 直接跳过，不补跑。
+    let initial_displays = enumerate_displays(&handle);
+    // SD-26：启动时清理上次会话残留的缩放孤儿键（例如显示器在应用关闭期间拔出）。
+    prune_orphan_scaling_modes_for_displays(&handle, &initial_displays).await;
+    let mut known_display_topology: Vec<String> = display_topology_snapshot(&initial_displays);
     let mut display_check = tokio::time::interval(Duration::from_secs(3));
     display_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // SD-17：纯净模式期间检出的拓扑变化置 pending，退出模式后强制补一次布局重建
+    // （即使布局形状签名未变，例如仅分辨率 / 位置变化，也需重建以重定位窗口）。
+    let mut pending_layout_rebuild = false;
 
     loop {
         // 每次醒来重读配置（热重载 / config 命令 / watcher 均落在此处生效）。
         let cfg = handle.config_manager.get_config();
-        // 多屏排列变更即时生效：同步引擎排列 → 对齐布局 → 立即按新布局
-        // 重建渲染器（关闭不再属于新布局的渲染器，并按各单元当前壁纸重新应用；不重新
-        // 采样，不改变用户当前壁纸）。排列未变化时不触发任何重建，避免无谓重建/闪屏。
-        let arr_changed = arrangement_changed(applied_arrangement, cfg.arrangement);
-        if arr_changed {
-            applied_arrangement = cfg.arrangement;
-            handle.engine.lock().await.set_arrangement(cfg.arrangement);
-        }
-        if reconcile_and_align(&handle, cfg.arrangement, &mut layout) {
-            handle.flush_playback();
-        }
-        if arr_changed {
-            rebuild_for_layout(&handle, &layout, &app).await;
-            // 布局/单元迁移已完成：通知 UI 重新拉取单元状态，避免继续显示迁移前快照。
-            if let Err(e) = app.emit("units-changed", ()) {
-                tracing::warn!(
-                    error = %e,
-                    "推送 units-changed 事件失败（UI 侧单元状态可能滞后）"
-                );
+        // SD-17：纯净模式内布局冻结——不推进 `applied_arrangement`、不对账 / 迁移、
+        // 不调用 `rebuild_for_layout`（其 `close_stale_renderers` 会关闭已被摘出置顶的
+        // 窗口，使 `PureModeState.lifted` 留下失效句柄）。退出编排会唤醒调度器，
+        // 届时按最新配置与拓扑补做（arr_changed / 形状签名变化 / pending 标记均会触发）。
+        if !mirrorstar_core::pure_mode::is_active() {
+            // 多屏排列变更即时生效：同步引擎排列 → 对齐布局 → 立即按新布局
+            // 重建渲染器（关闭不再属于新布局的渲染器，并按各单元当前壁纸重新应用；不重新
+            // 采样，不改变用户当前壁纸）。排列未变化时不触发任何重建，避免无谓重建/闪屏。
+            let arr_changed = arrangement_changed(applied_arrangement, cfg.arrangement);
+            if arr_changed {
+                applied_arrangement = cfg.arrangement;
+                handle.engine.lock().await.set_arrangement(cfg.arrangement);
+            }
+            // SD-11：除排列外，主屏变化（Windows 切换主显示器 / 拔掉主屏由系统提升）或
+            // 单元→显示器分配变化同样改变布局形状，必须按新布局重建渲染器并通知 UI；
+            // 此前只比较 Arrangement，画面与单元状态会脱节。
+            let prev_layout_shape = layout_shape_signature(&layout);
+            let outcome = reconcile_and_align(&handle, cfg.arrangement, &mut layout);
+            if outcome.changed {
+                handle.flush_playback();
+            }
+            let layout_changed = arr_changed
+                || pending_layout_rebuild
+                || layout_shape_signature(&layout) != prev_layout_shape;
+            if layout_changed {
+                pending_layout_rebuild = false;
+                rebuild_for_layout(&handle, &layout, &app).await;
+                // 布局/单元迁移已完成：通知 UI 重新拉取单元状态，避免继续显示迁移前快照。
+                emit_units_changed(&app);
+            }
+            // SD-02（根治）：仅对「本轮 reconcile 中因壁纸被删而清空 current」的 live 单元
+            // 立即补位，且遵循 DR-21 同口径门控（轮换启用 + 单元启用）。不会误伤从未设置过
+            // 壁纸的空单元（例如首次安装后仅添加壁纸时被 wake 唤醒），轮换关闭时保持手动控制。
+            if !outcome.cleared_current_keys.is_empty() {
+                refill_scrubbed_current_units(
+                    &handle,
+                    &layout,
+                    &app,
+                    &outcome.cleared_current_keys,
+                )
+                .await;
+                handle.flush_playback();
             }
         }
 
@@ -475,9 +601,6 @@ async fn run_loop(
             None
         };
 
-        let wake = handle.wake.clone();
-        let notified = wake.notified();
-        tokio::pin!(notified);
         let manual_fut = manual_rx.recv();
         tokio::pin!(manual_fut);
         let pool_apply_fut = pool_apply_rx.recv();
@@ -501,7 +624,8 @@ async fn run_loop(
 
         let why = tokio::select! {
             _ = &mut sleep => Why::Timed,
-            _ = &mut notified => Why::Wake,
+            // SD-20：唤醒改为缓冲通道（SchedulerWake），通知不会在主循环忙碌时丢失。
+            _ = wake_rx.recv() => Why::Wake,
             m = &mut manual_fut => Why::Manual(m),
             k = &mut pool_apply_fut => Why::PoolApply(k),
             _ = display_check.tick() => Why::DisplayCheck,
@@ -528,32 +652,68 @@ async fn run_loop(
                 }
             }
             Why::Wake => {
+                // SD-20：合并排队中的重复唤醒（一次失效重建 + 重算 deadline 即可覆盖）。
+                while wake_rx.try_recv().is_ok() {}
                 // config / 暂停 / 池成员 / 编排变化：整体失效重建（DR-23）+ 重算 deadline。
+                // 失效按当前 layout 执行（循环顶部已完成对账，避免按旧 layout 失效）。
                 invalidate_all_samplers(&handle, &layout);
                 next_rotation = None;
             }
             Why::DisplayCheck => {
-                // 显示器热插拔：仅当 id 集合真正变化时推送新列表并即时生效
-                //（与排列变更一致）；集合未变化不做任何副作用，避免误触发重建 / 闪屏。
+                // SD-10：拓扑快照纳入几何（分辨率 / DPI / 相对位置 / 主屏标记），
+                // 不再只比 id 集合。检测调用的是实时枚举（不走 5s 缓存），检测前
+                // 仍失效缓存以确保随后 reconcile / 嵌入 / arrangement_window_rects
+                // 不沿用旧拓扑缓存。
+                {
+                    let mut desktop = handle.desktop.lock().unwrap_or_else(|e| e.into_inner());
+                    desktop.invalidate_display_cache();
+                }
                 let displays = enumerate_displays(&handle);
-                let current_ids = display_ids(&displays);
-                if display_set_changed(&known_display_ids, &current_ids) {
-                    known_display_ids = current_ids;
-                    // 拓扑变化：先失效 DesktopIntegrator 的 5s 显示器缓存，确保随后
-                    // reconcile/重建/嵌入使用最新显示器列表而非旧缓存。
-                    {
-                        let mut desktop = handle.desktop.lock().unwrap_or_else(|e| e.into_inner());
-                        desktop.invalidate_display_cache();
+                // SD-28：枚举瞬时失败会返回空列表，不得当作"全部显示器被拔出"进入
+                // 拓扑变化分支（否则空布局 → close_stale_renderers 关闭全部渲染器 +
+                // 全量重建，所有壁纸闪断）。空快照视为无效，跳过本轮检测并保留已知
+                // 拓扑，下一次 tick 再判。
+                if !display_snapshot_usable(&displays) {
+                    tracing::warn!(
+                        "显示器枚举返回空列表（疑似瞬时失败），跳过本轮拓扑检测（保留已知拓扑与现有壁纸）"
+                    );
+                    continue;
+                }
+                let current_topology = display_topology_snapshot(&displays);
+                if display_topology_changed(&known_display_topology, &current_topology) {
+                    known_display_topology = current_topology;
+                    // 拓扑变化：桌面集成器缓存已在检测前失效；额外失效 SCREEN_SIZE
+                    // 全局分辨率缓存（GDI 渲染器仅靠 GDI 窗口消息失效，WorkerW 子窗口
+                    // 可能收不到），确保后续重建读取新分辨率。
+                    mirrorstar_core::wallpaper::invalidate_screen_size_cache();
+                    // SD-26：拓扑变化后清理已消失显示器的缩放映射孤儿键（保留 "all"），
+                    // 持久化并同步引擎记忆，避免显示器 id 复用继承旧缩放。
+                    prune_orphan_scaling_modes_for_displays(&handle, &displays).await;
+                    // SD-17：纯净模式内布局冻结——只记录新拓扑并通知 UI，不 reconcile /
+                    // 不重建（`close_stale_renderers` 会关闭已摘出的置顶窗口），置 pending
+                    // 待退出模式（退出编排唤醒调度器）后补做。
+                    if mirrorstar_core::pure_mode::is_active() {
+                        pending_layout_rebuild = true;
+                        if let Err(e) = app.emit(ui_events::DISPLAYS_CHANGED, &displays) {
+                            tracing::warn!(
+                                error = %e,
+                                "推送 displays-changed 事件失败（UI 侧显示器列表可能滞后）"
+                            );
+                        }
+                        next_rotation = None;
+                        continue;
                     }
-                    // 热插拔发生在 `tokio::select!` 等待期，循环顶部的 reconcile 用的是
+                    // 拓扑变化发生在 `tokio::select!` 等待期，循环顶部的 reconcile 用的是
                     // 旧显示器集 → 此处 layout 已过期。重建前必须按新显示器集重新对账，
                     // 否则 `rebuild_for_layout` 无法关闭已拔出显示器的渲染器（残留 / 可能
                     // 回写），且下一轮顶部虽修正 layout 也不会再重建（无自愈）。
-                    if reconcile_and_align(&handle, cfg.arrangement, &mut layout) {
+                    let outcome = reconcile_and_align(&handle, cfg.arrangement, &mut layout);
+                    if outcome.changed {
                         handle.flush_playback();
                     }
-                    // 按新布局即时重建（关闭已拔出显示器的渲染器，并按各单元当前壁纸重新应用）。
-                    if let Err(e) = app.emit("displays-changed", &displays) {
+                    // 按新布局即时重建（关闭已拔出显示器的渲染器，按新几何重定位窗口，
+                    // 并按各单元当前壁纸重新应用）。
+                    if let Err(e) = app.emit(ui_events::DISPLAYS_CHANGED, &displays) {
                         tracing::warn!(
                             error = %e,
                             "推送 displays-changed 事件失败（UI 侧显示器列表可能滞后）"
@@ -562,6 +722,17 @@ async fn run_loop(
                     invalidate_all_samplers(&handle, &layout);
                     next_rotation = None;
                     rebuild_for_layout(&handle, &layout, &app).await;
+                    // 拓扑变化可能伴随主屏提升 / 布局形状变化（SD-11）：同步通知 UI 单元状态。
+                    emit_units_changed(&app);
+                    if !outcome.cleared_current_keys.is_empty() {
+                        refill_scrubbed_current_units(
+                            &handle,
+                            &layout,
+                            &app,
+                            &outcome.cleared_current_keys,
+                        )
+                        .await;
+                    }
                     handle.flush_playback();
                 }
             }
@@ -586,7 +757,14 @@ async fn run_loop(
                         } else {
                             let target = resolve_target_key(&layout, key);
                             if let Some(k) = target {
-                                sample_and_apply_unit(&handle, &layout, &k, &app).await;
+                                sample_and_apply_unit(
+                                    &handle,
+                                    &layout,
+                                    &k,
+                                    &app,
+                                    RotateSource::Manual,
+                                )
+                                .await;
                             }
                         }
                         handle.flush_playback();
@@ -608,7 +786,7 @@ async fn run_loop(
                         "纯净壁纸模式运行中，跳过活跃池切换的立即换图"
                     );
                 } else if let Some(k) = resolve_target_key(&layout, Some(key)) {
-                    apply_unit_pool_now(&handle, &layout, &k, &app).await;
+                    apply_unit_pool_now(&handle, &layout, &k, &app, RotateSource::Manual).await;
                 }
                 handle.flush_playback();
             }
@@ -628,13 +806,12 @@ fn rotation_interval(cfg: &AppConfig) -> Duration {
 ///   "从 all 分发到各屏，游标/袋重建"）；
 /// - `PerMonitor → AllSame/Span`：主屏单元 → `all`（主屏无 current 时由
 ///   [`choose_merge_source`] 在调用侧回退到首个有壁纸的屏）；
-/// - `PerMonitor → PerMonitor`：主屏变化时 old primary → new primary；
-/// - 其余：无迁移。
+/// - `PerMonitor → PerMonitor`（主屏切换）与其余：无迁移（单元按显示器 id 独立持有
+///   状态，主屏切换不应把旧主屏状态覆盖到新主屏单元）。
 fn resolve_migrations(
     prev_arrangement: Arrangement,
     arrangement: Arrangement,
     prev_primary: Option<&str>,
-    new_primary: Option<&str>,
     live_keys: &[String],
     had_all_unit: bool,
 ) -> Vec<(String, String)> {
@@ -658,10 +835,10 @@ fn resolve_migrations(
         (Arrangement::PerMonitor, Arrangement::AllSame | Arrangement::Span) => prev_primary
             .map(|pk| vec![(pk.to_string(), layout::ALL_UNIT_KEY.to_string())])
             .unwrap_or_default(),
-        (Arrangement::PerMonitor, Arrangement::PerMonitor) => match (prev_primary, new_primary) {
-            (Some(old), Some(new)) if old != new => vec![(old.to_string(), new.to_string())],
-            _ => Vec::new(),
-        },
+        // PerMonitor → PerMonitor 无迁移：单元 key 是显示器 id，各屏独立持有自己的
+        // 当前壁纸 / 池 / 游标。主屏切换（Windows 设为主显示器 / 拔屏提升）不应把
+        // 旧主屏状态覆盖到新主屏单元（否则单元状态与各屏渲染器脱节）；DR-22 仅定义
+        // 「PerMonitor ↔ AllSame/Span」跨全局单元的迁移。
         _ => Vec::new(),
     }
 }
@@ -686,6 +863,15 @@ fn choose_merge_source(
     keys.first().map(|key| (*key).as_str().to_string())
 }
 
+/// 对账结果（SD-02 / SD-11）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ReconcileOutcome {
+    /// 单元状态是否有变更（需落盘 `playback.toml`）。
+    changed: bool,
+    /// 因 `current_wallpaper_id` 指向已删壁纸而被清空的 **live** 单元 key（SD-02 补位依据）。
+    cleared_current_keys: Vec<String>,
+}
+
 /// 按当前排列枚举显示器，经布局域 `layout::plan` 建立 / 对齐单元映射；清理引用已删
 /// 壁纸 / 已删池的条目并回退；排列切换时按 DR-22 迁移主屏 / `all` 单元状态到目标单元。
 ///
@@ -695,7 +881,7 @@ fn reconcile_and_align(
     handle: &SchedulerHandle,
     arrangement: Arrangement,
     layout: &mut LayoutPlane,
-) -> bool {
+) -> ReconcileOutcome {
     // DR-22 迁移需在上次映射被覆盖前快照"来源"侧状态。
     let mut changed = false;
     let prev_arrangement = layout.arrangement;
@@ -713,6 +899,7 @@ fn reconcile_and_align(
     // 单元划分规则收敛到布局域（纯函数，可单测）。
     let monitors: Vec<LayoutMonitor> = displays.iter().map(LayoutMonitor::from).collect();
     *layout = layout::plan(arrangement, &monitors);
+    let live_unit_keys: HashSet<String> = layout::unit_keys(layout).into_iter().collect();
 
     // 对齐到已建 / 新建单元。孤儿单元（已拔屏 / 编排不再覆盖）不做任何降级、直接保留，
     // 回归"默认全开"模型（它们不在 layout::unit_keys，天然不参与轮换迭代）；清理已删池 /
@@ -734,7 +921,6 @@ fn reconcile_and_align(
         prev_arrangement,
         arrangement,
         prev_primary.as_deref(),
-        layout.primary.as_deref(),
         &live_keys,
         had_all_unit,
     );
@@ -762,26 +948,51 @@ fn reconcile_and_align(
             continue;
         };
         if let Some(dst) = play.units.get_mut(&dst_key) {
-            dst.current_wallpaper_id = src.current_wallpaper_id.clone();
-            dst.active_pool = src.active_pool.clone();
-            dst.order_cursor = src.order_cursor.clone();
-            dst.bag_remaining = src.bag_remaining.clone();
-            dst.enabled = src.enabled;
+            migrate_unit_state(&src, dst);
         }
     }
 
     // current / active_pool / order_cursor / bag_remaining 一致性：剔除引用已删
-    // 壁纸 / 已删池的条目（DR-34 / DR-35）。
-    for u in play.units.values_mut() {
+    // 壁纸 / 已删池的条目（DR-34 / DR-35）。同时记录被清空 current 的 live 单元，
+    // 供 SD-02 精确补位（而非扫描所有空单元）。
+    let mut cleared_current_keys: Vec<String> = Vec::new();
+    for (key, unit) in play.units.iter_mut() {
+        let had_current = unit.current_wallpaper_id.is_some();
         if scrub_unit_refs(
-            u,
+            unit,
             |id| cm.get_wallpaper(id).is_some(),
             |pid| cm.get_pool(pid).is_some(),
         ) {
             changed = true;
+            if had_current && unit.current_wallpaper_id.is_none() && live_unit_keys.contains(key) {
+                cleared_current_keys.push(key.clone());
+            }
         }
     }
-    changed
+    cleared_current_keys.sort();
+    ReconcileOutcome {
+        changed,
+        cleared_current_keys,
+    }
+}
+
+/// 排列切换时迁移单元状态（SD-19，纯函数便于单测）。
+///
+/// 同步 `current` / `active_pool` / `enabled` / `history`，并**失效采样器**
+///（洗牌袋清空、顺序游标锚定到迁移后的 current）：历史栈随单元迁移保证排列切换后
+/// 「上一张」仍可用；采样器失效避免沿用旧单元的袋 / 游标导致迁移后首轮采样错位。
+fn migrate_unit_state(src: &Unit, dst: &mut Unit) {
+    dst.current_wallpaper_id = src.current_wallpaper_id.clone();
+    dst.active_pool = src.active_pool.clone();
+    dst.enabled = src.enabled;
+    dst.history = src.history.clone();
+    let mut sampler = SamplerState {
+        order_cursor: dst.order_cursor.clone(),
+        bag_remaining: dst.bag_remaining.clone(),
+    };
+    invalidate_sampler(&mut sampler, dst.current_wallpaper_id.as_deref());
+    dst.order_cursor = sampler.order_cursor;
+    dst.bag_remaining = sampler.bag_remaining;
 }
 
 /// 单元条目的引用失效清理（纯函数，DR-34 / DR-35）：剔除引用已删壁纸 / 已删池
@@ -790,7 +1001,7 @@ fn reconcile_and_align(
 /// - `current_wallpaper_id` 引用已删壁纸 → `None`；
 /// - `active_pool` 引用已删池 → `None`（回退"全部"池）；
 /// - `order_cursor` 引用已删壁纸 → `None`；
-/// - `bag_remaining` 过滤掉已删壁纸的 id（保留仍存在的）。
+/// - `bag_remaining` / `history` 过滤掉已删壁纸的 id（保留仍存在的）；
 ///
 /// 存活判定由调用方以 `wallpaper_live` / `pool_live` 闭包注入，使本函数保持纯且可单测。
 fn scrub_unit_refs(
@@ -824,7 +1035,16 @@ fn scrub_unit_refs(
     }
     let old_len = unit.bag_remaining.len();
     unit.bag_remaining.retain(|id| wallpaper_live(id));
-    changed || unit.bag_remaining.len() != old_len
+    if unit.bag_remaining.len() != old_len {
+        changed = true;
+    }
+    // SD-19：history 同步清理已删壁纸引用，避免「上一张」反复尝试悬空条目。
+    let old_history_len = unit.history.len();
+    unit.history.retain(|id| wallpaper_live(id));
+    if unit.history.len() != old_history_len {
+        changed = true;
+    }
+    changed
 }
 
 /// 失效重建所有单元的采样器（DR-23）：清袋，游标锚定到当前壁纸。
@@ -1029,7 +1249,7 @@ async fn apply_boot(handle: &SchedulerHandle, layout: &LayoutPlane, app: &tauri:
                 )
                 .await;
                 if result == UnitApplyResult::Applied {
-                    emit_rotated(app, &key, &id);
+                    emit_rotated(app, &key, &id, RotateSource::Boot);
                     applied += 1;
                 } else {
                     failed += 1;
@@ -1049,7 +1269,8 @@ async fn apply_boot(handle: &SchedulerHandle, layout: &LayoutPlane, app: &tauri:
             BootDecision::Advance => {
                 // sample_and_apply_unit 内部 emit rotated；返回 Some(id) 表示应用成功，
                 // None 表示无可换（池不足 / 采样为空 / apply 失败），仅用于日志区分。
-                let result = sample_and_apply_unit(handle, layout, &key, app).await;
+                let result =
+                    sample_and_apply_unit(handle, layout, &key, app, RotateSource::Boot).await;
                 let result_label = if result.is_some() {
                     applied += 1;
                     "applied"
@@ -1129,21 +1350,114 @@ fn arrangement_changed(applied: Arrangement, current: Arrangement) -> bool {
 
 // ── 显示器热插拔检测─────────────────────────────────────────────────
 
-/// 提取显示器 id 列表（顺序不保证，集合比较由 [`display_set_changed`] 归一）。
-fn display_ids(displays: &[DisplayInfo]) -> Vec<String> {
-    displays.iter().map(|d| d.id.clone()).collect()
+/// 显示器拓扑快照项（id + 分辨率 + 相对位置 + DPI + 主屏标记），排序后逐项比较（SD-10）。
+///
+/// 仅比较 id 集合会漏掉「改分辨率 / 改 DPI / 调整显示器相对位置 / 切换主显示器」等
+/// 拓扑变化，导致窗口几何 / 布局不重建。
+fn display_topology_snapshot(displays: &[DisplayInfo]) -> Vec<String> {
+    let mut snapshot: Vec<String> = displays
+        .iter()
+        .map(|d| {
+            format!(
+                "{}|{}x{}@{},{}|dpi{}|{}",
+                d.id,
+                d.width,
+                d.height,
+                d.x,
+                d.y,
+                d.dpi,
+                u8::from(d.is_primary)
+            )
+        })
+        .collect();
+    snapshot.sort_unstable();
+    snapshot
 }
 
-/// 显示器 id 集合是否发生变化（纯函数，顺序无关）。
+/// 显示器拓扑是否发生变化（快照已排序，顺序无关）。
+fn display_topology_changed(prev: &[String], next: &[String]) -> bool {
+    prev != next
+}
+
+/// 显示器枚举快照是否可用（纯函数，便于单测）。
 ///
-/// 排序后逐项比较，忽略枚举顺序差异；集合相同返回 `false`（同值短路，避免周期性
-/// 检测误触发重建 / 闪屏）。
-fn display_set_changed(prev: &[String], next: &[String]) -> bool {
-    let mut a: Vec<&str> = prev.iter().map(String::as_str).collect();
-    let mut b: Vec<&str> = next.iter().map(String::as_str).collect();
-    a.sort_unstable();
-    b.sort_unstable();
-    a != b
+/// SD-28：`EnumDisplayMonitors` 瞬时失败会返回空列表；空快照不是合法的桌面拓扑
+/// （Windows 会话至少有一个主显示器），必须视为无效并跳过本轮拓扑检测，避免被
+/// 当作"全部拔出"触发全量关闭重建。
+fn display_snapshot_usable(displays: &[DisplayInfo]) -> bool {
+    !displays.is_empty()
+}
+
+/// SD-26：清理缩放映射中已消失显示器的孤儿键（保留 `"all"` 兜底键），返回是否有删除。
+///
+/// 显示器拔除 / 拓扑变化后 `scaling.modes` 中残留的 `\\.\DISPLAYn` 键会被后续插回的
+/// 显示器复用而继承旧缩放；UI 内存裁剪后的映射若整表写回还会永久丢失持久化项。
+fn prune_orphan_scaling_modes(
+    modes: &mut BTreeMap<String, ScalingMode>,
+    live_ids: &[String],
+) -> bool {
+    let before = modes.len();
+    let live: HashSet<&str> = live_ids.iter().map(|id| id.as_str()).collect();
+    modes.retain(|key, _| key == "all" || live.contains(key.as_str()));
+    modes.len() != before
+}
+
+/// SD-26：按当前显示器枚举清理配置中的缩放孤儿键并持久化 + 同步引擎记忆快照。
+///
+/// 空显示器列表（枚举瞬时失败，SD-28 同口径）不清理，避免误删全部配置。
+async fn prune_orphan_scaling_modes_for_displays(
+    handle: &SchedulerHandle,
+    displays: &[DisplayInfo],
+) {
+    if !display_snapshot_usable(displays) {
+        return;
+    }
+    let live_ids: Vec<String> = displays.iter().map(|d| d.id.clone()).collect();
+    let mut cfg = handle.config_manager.get_config();
+    if !prune_orphan_scaling_modes(&mut cfg.scaling.modes, &live_ids) {
+        return;
+    }
+    let remaining = cfg.scaling.modes.len();
+    if let Err(e) = handle.config_manager.update_config(cfg) {
+        tracing::warn!(
+            error = %e,
+            "清理缩放映射孤儿键后持久化配置失败（保留内存旧映射）"
+        );
+        return;
+    }
+    let modes = handle.config_manager.get_config().scaling.modes;
+    let mut engine = handle.engine.lock().await;
+    engine.restore_scaling_modes(&modes);
+    tracing::info!(remaining, "已清理显示器拓扑变化后的缩放映射孤儿键（SD-26）");
+}
+
+/// 布局形状签名（顺序无关）：主屏 + 单元→显示器集合（SD-11 布局变化判定）。
+///
+/// `unit_displays` 的显示器列表在全局编排下可能随枚举顺序变化，排序后再比较避免
+/// 误判；主屏或单元划分真正变化时签名不同。
+#[allow(clippy::type_complexity)]
+fn layout_shape_signature(layout: &LayoutPlane) -> (Option<String>, Vec<(String, Vec<String>)>) {
+    let mut units: Vec<(String, Vec<String>)> = layout
+        .unit_displays
+        .iter()
+        .map(|(key, displays)| {
+            let mut ids = displays.clone();
+            ids.sort();
+            (key.clone(), ids)
+        })
+        .collect();
+    units.sort();
+    (layout.primary.clone(), units)
+}
+
+/// 推送 `units-changed` 事件（SD-01 / SD-11）：布局 / 单元迁移完成后通知 UI 重拉单元状态。
+fn emit_units_changed(app: &tauri::AppHandle) {
+    if let Err(e) = app.emit(ui_events::UNITS_CHANGED, ()) {
+        tracing::warn!(
+            error = %e,
+            "推送 units-changed 事件失败（UI 侧单元状态可能滞后）"
+        );
+    }
 }
 
 /// 枚举当前显示器列表（加锁取 `DesktopIntegrator` 后调用）。
@@ -1238,8 +1552,66 @@ async fn rebuild_for_layout(
 async fn rotate_all(handle: &SchedulerHandle, layout: &LayoutPlane, app: &tauri::AppHandle) {
     for key in layout::unit_keys(layout) {
         if unit_is_rotatable(handle, &key) {
-            sample_and_apply_unit(handle, layout, &key, app).await;
+            sample_and_apply_unit(handle, layout, &key, app, RotateSource::Auto).await;
         }
+    }
+}
+
+/// SD-02（根治）：删除当前壁纸后是否立即补位的决策，与 DR-21 启动填充同口径。
+///
+/// 只有轮换已启用且该调度单元启用时，调度器才负责自动选图补位；轮换关闭时保持
+/// 「手动控制」语义，不因删除当前壁纸擅自改设库内其它壁纸。
+fn should_refill_after_current_deleted(rotation_enabled: bool, unit_enabled: bool) -> bool {
+    rotation_enabled && unit_enabled
+}
+
+/// SD-02（根治）：仅对「本轮 reconcile 中因壁纸被删而清空 current」的 live 单元补位。
+///
+/// 与旧实现（扫描所有 current 为空的单元 + 任意 wake 触发）的关键区别：
+/// 1. 只处理 `cleared_current_keys`（由 `scrub_unit_refs` 精确产出），不会误伤从未
+///    设置过壁纸的空单元（如首次使用仅添加壁纸触发 wake 时被擅自设图）；
+/// 2. 门控与 DR-21 一致（全局轮换启用 + 单元启用），轮换关闭时保持手动控制；
+/// 3. 纯净壁纸模式内跳过（模式内画面与置顶状态不可被变更；退出后由 wake 重算）。
+///
+/// 复用 [`apply_unit_pool_now`]：池内仅 1 张候选时直接应用，≥2 时走常规采样；
+/// 池为空 / 无可用候选保持空白。调用方负责 `flush_playback`。
+async fn refill_scrubbed_current_units(
+    handle: &SchedulerHandle,
+    layout: &LayoutPlane,
+    app: &tauri::AppHandle,
+    keys: &[String],
+) {
+    if keys.is_empty() {
+        return;
+    }
+    if mirrorstar_core::pure_mode::is_active() {
+        tracing::info!("纯净壁纸模式运行中，跳过已删当前壁纸的自动补位");
+        return;
+    }
+    let rotation_enabled = handle.config_manager.get_config().rotation.enabled;
+    let live_keys: HashSet<String> = layout::unit_keys(layout).into_iter().collect();
+    for key in keys {
+        if !live_keys.contains(key) {
+            continue;
+        }
+        let unit_enabled = handle
+            .playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .units
+            .get(key)
+            .is_some_and(|unit| unit.enabled);
+        if !should_refill_after_current_deleted(rotation_enabled, unit_enabled) {
+            tracing::info!(
+                key = %key,
+                rotation_enabled,
+                unit_enabled,
+                "当前壁纸被删除但轮换未启用 / 单元停用，保持空态（手动控制语义）"
+            );
+            continue;
+        }
+        tracing::info!(key = %key, "当前壁纸被删除，立即从生效池补位（SD-02）");
+        apply_unit_pool_now(handle, layout, key, app, RotateSource::Auto).await;
     }
 }
 
@@ -1250,6 +1622,7 @@ async fn sample_and_apply_unit(
     layout: &LayoutPlane,
     key: &str,
     app: &tauri::AppHandle,
+    source: RotateSource,
 ) -> Option<String> {
     let (order, active_pool, cursor, bag, current_id) = {
         let mut play = handle.playback.lock().unwrap_or_else(|e| e.into_inner());
@@ -1286,7 +1659,7 @@ async fn sample_and_apply_unit(
     .await
     {
         UnitApplyResult::Applied => {
-            emit_rotated(app, key, &target);
+            emit_rotated(app, key, &target, source);
             Some(target)
         }
         _ => None,
@@ -1332,6 +1705,7 @@ async fn apply_unit_pool_now(
     layout: &LayoutPlane,
     key: &str,
     app: &tauri::AppHandle,
+    source: RotateSource,
 ) {
     let (active_pool, current_id) = {
         let play = handle.playback.lock().unwrap_or_else(|e| e.into_inner());
@@ -1354,12 +1728,12 @@ async fn apply_unit_pool_now(
             .await
                 == UnitApplyResult::Applied
             {
-                emit_rotated(app, key, &id);
+                emit_rotated(app, key, &id, source);
             }
         }
         // 池 ≥2：复用轮换采样（排除当前壁纸，游标 / 洗牌袋已按新池失效重建）。
         PoolApplyPlan::Sample => {
-            sample_and_apply_unit(handle, layout, key, app).await;
+            sample_and_apply_unit(handle, layout, key, app, source).await;
         }
     }
 }
@@ -1461,7 +1835,7 @@ async fn apply_wallpaper_to_unit(
         match outcome {
             Ok(ApplyOutcome::Swapped) => {
                 any_ok = true;
-                let _ = app.emit("wallpaper-state-changed", disp.clone());
+                let _ = app.emit(ui_events::WALLPAPER_STATE_CHANGED, disp.clone());
             }
             Ok(ApplyOutcome::Skipped) => {
                 // 未换（同目标短路）：不 emit rotated、不算错误。
@@ -1644,12 +2018,13 @@ fn has_rotatable_unit(handle: &SchedulerHandle, layout: &LayoutPlane) -> bool {
         .any(|k| unit_is_rotatable(handle, &k))
 }
 
-fn emit_rotated(app: &tauri::AppHandle, key: &str, wallpaper_id: &str) {
+fn emit_rotated(app: &tauri::AppHandle, key: &str, wallpaper_id: &str, source: RotateSource) {
     if let Err(e) = app.emit(
-        "wallpaper-rotated",
+        ui_events::WALLPAPER_ROTATED,
         RotatedPayload {
             key: key.to_string(),
             wallpaper_id: wallpaper_id.to_string(),
+            source: source.as_str(),
         },
     ) {
         tracing::warn!(error = %e, "emit wallpaper-rotated 失败（DR-30）");
@@ -1657,1039 +2032,4 @@ fn emit_rotated(app: &tauri::AppHandle, key: &str, wallpaper_id: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::wallpaper_switch::AtomicSwapInProgressGuard;
-    use mirrorstar_core::WallpaperRenderer;
-
-    /// 构造布局平面：PerMonitor 时 keys 即各显示器单元（primary 指向其中一个）；
-    /// AllSame / Span 时以全局单元 key（`layout::ALL_UNIT_KEY`）承载全部，primary 仅作默认值。
-    fn layout_with(arrangement: Arrangement, keys: &[&str], primary: Option<&str>) -> LayoutPlane {
-        let mut l = LayoutPlane {
-            arrangement,
-            ..Default::default()
-        };
-        for k in keys {
-            l.unit_displays
-                .insert((*k).to_string(), vec![(*k).to_string()]);
-            l.display_order.push((*k).to_string());
-        }
-        l.primary = primary.map(str::to_owned);
-        l
-    }
-
-    // ── resolve_target_key（手动"下一张"目标解析）─────────────────────────
-
-    #[test]
-    fn target_all_same_always_returns_all_when_unit_exists() {
-        let l = layout_with(Arrangement::AllSame, &[layout::ALL_UNIT_KEY], None);
-        // AllSame 下无论 key 为何均回退全局单元
-        assert_eq!(
-            resolve_target_key(&l, Some("any".to_string())).as_deref(),
-            Some(layout::ALL_UNIT_KEY)
-        );
-        assert_eq!(
-            resolve_target_key(&l, None).as_deref(),
-            Some(layout::ALL_UNIT_KEY)
-        );
-    }
-
-    #[test]
-    fn target_span_returns_none_when_all_unit_absent() {
-        // Span 但无显示器（unit_displays 无 all）→ 无有效目标
-        let l = layout_with(Arrangement::Span, &[], None);
-        assert_eq!(resolve_target_key(&l, None), None);
-    }
-
-    #[test]
-    fn target_per_monitor_defaults_to_primary() {
-        let l = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("a"));
-        assert_eq!(resolve_target_key(&l, None).as_deref(), Some("a"));
-    }
-
-    #[test]
-    fn target_per_monitor_uses_explicit_key() {
-        let l = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("a"));
-        assert_eq!(
-            resolve_target_key(&l, Some("b".to_string())).as_deref(),
-            Some("b")
-        );
-    }
-
-    #[test]
-    fn target_per_monitor_unknown_key_ignored() {
-        let l = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("a"));
-        assert_eq!(resolve_target_key(&l, Some("ghost".to_string())), None);
-    }
-
-    // ── unit_covers_primary / primary_display_id（主屏首帧跟踪）────────────
-
-    #[test]
-    fn covers_primary_per_monitor_only_primary_unit() {
-        let l = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("a"));
-        assert!(unit_covers_primary(&l, "a"), "主屏单元应覆盖主屏");
-        assert!(!unit_covers_primary(&l, "b"), "非主屏单元不应覆盖主屏");
-    }
-
-    #[test]
-    fn covers_primary_per_monitor_falls_back_to_first_display() {
-        // 无显式主屏（如枚举未标记 is_primary）→ 回退 display_order 首个
-        let l = layout_with(Arrangement::PerMonitor, &["a", "b"], None);
-        assert!(unit_covers_primary(&l, "a"));
-        assert!(!unit_covers_primary(&l, "b"));
-    }
-
-    #[test]
-    fn covers_primary_global_arrangements_always_true() {
-        // AllSame / Span：全局单元覆盖全部显示器（含主屏），任意 key 均视为覆盖。
-        let all_same = layout_with(Arrangement::AllSame, &[layout::ALL_UNIT_KEY], None);
-        assert!(unit_covers_primary(&all_same, layout::ALL_UNIT_KEY));
-        assert!(unit_covers_primary(&all_same, "anything"));
-        let span = layout_with(Arrangement::Span, &[layout::ALL_UNIT_KEY], None);
-        assert!(unit_covers_primary(&span, layout::ALL_UNIT_KEY));
-    }
-
-    #[test]
-    fn primary_display_id_fallback_chain() {
-        let mut l = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("b"));
-        let displays = vec!["c".to_string()];
-
-        // 1) 优先 layout.primary
-        assert_eq!(
-            primary_display_id(&l, &displays).as_deref(),
-            Some("b"),
-            "应优先使用 layout.primary"
-        );
-
-        // 2) 无 primary → display_order.first()
-        l.primary = None;
-        assert_eq!(
-            primary_display_id(&l, &displays).as_deref(),
-            Some("a"),
-            "无主屏时应回退 display_order.first()"
-        );
-
-        // 3) 无 primary / 无 display_order → 首个显示器
-        l.display_order.clear();
-        assert_eq!(
-            primary_display_id(&l, &displays).as_deref(),
-            Some("c"),
-            "无主屏与枚举顺序时应回退 displays.first()"
-        );
-
-        // 4) 全部为空 → None
-        assert_eq!(primary_display_id(&l, &[]), None);
-    }
-
-    // ── startup_primary_unit_key（启动期主屏首帧目标单元）──────────────────
-
-    #[test]
-    fn startup_unit_key_per_monitor_prefers_primary() {
-        let l = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("b"));
-        assert_eq!(startup_primary_unit_key(&l).as_deref(), Some("b"));
-    }
-
-    #[test]
-    fn startup_unit_key_per_monitor_falls_back_to_first_display() {
-        let l = layout_with(Arrangement::PerMonitor, &["a", "b"], None);
-        assert_eq!(startup_primary_unit_key(&l).as_deref(), Some("a"));
-    }
-
-    #[test]
-    fn startup_unit_key_global_arrangement_returns_all() {
-        for arrangement in [Arrangement::AllSame, Arrangement::Span] {
-            let l = layout_with(arrangement, &[layout::ALL_UNIT_KEY], None);
-            assert_eq!(
-                startup_primary_unit_key(&l).as_deref(),
-                Some(layout::ALL_UNIT_KEY),
-                "全局编排应返回全局单元 key"
-            );
-        }
-    }
-
-    #[test]
-    fn startup_unit_key_empty_layout_returns_none() {
-        // 空布局（无主屏 / 无显示器顺序）→ None
-        let l = LayoutPlane::default();
-        assert_eq!(startup_primary_unit_key(&l), None);
-    }
-
-    // ── plan_pool_apply（N3 切池立即换图的目标决策）────────────────────────
-
-    fn pool_entry(id: &str) -> PoolEntry {
-        PoolEntry {
-            id: id.to_string(),
-            ty: WallpaperType::Image,
-            path: format!("C:/wallpapers/{id}.jpg"),
-        }
-    }
-
-    #[test]
-    fn pool_apply_keeps_when_no_candidates() {
-        // 空池（或全被过滤）→ 保持现图，不能把正在显示的壁纸清掉。
-        assert_eq!(plan_pool_apply(&[], Some("a")), PoolApplyPlan::Keep);
-        assert_eq!(plan_pool_apply(&[], None), PoolApplyPlan::Keep);
-    }
-
-    #[test]
-    fn pool_apply_applies_single_candidate_when_not_current() {
-        // 池内仅 1 张且非当前 → 必须直接应用（轮换入口池 <2 会返回 None，不能复用）。
-        let c = vec![pool_entry("b")];
-        assert_eq!(
-            plan_pool_apply(&c, Some("a")),
-            PoolApplyPlan::Apply("b".to_string())
-        );
-    }
-
-    #[test]
-    fn pool_apply_keeps_when_single_candidate_is_current() {
-        let c = vec![pool_entry("b")];
-        assert_eq!(plan_pool_apply(&c, Some("b")), PoolApplyPlan::Keep);
-    }
-
-    #[test]
-    fn pool_apply_samples_when_multiple_candidates() {
-        // 池 ≥2 → 走常规轮换采样（sample_next 自动排除当前壁纸）。
-        let c = vec![pool_entry("a"), pool_entry("b")];
-        assert_eq!(plan_pool_apply(&c, Some("a")), PoolApplyPlan::Sample);
-    }
-
-    // ── resolve_migrations / choose_merge_source（DR-22 编排切换迁移）──────
-
-    fn keys(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| (*s).to_string()).collect()
-    }
-
-    #[test]
-    fn migration_all_same_to_per_monitor_distributes_to_all_live_displays() {
-        // all → 所有 live 显示器单元（按 key 排序，含主屏与次屏）
-        assert_eq!(
-            resolve_migrations(
-                Arrangement::AllSame,
-                Arrangement::PerMonitor,
-                Some("m1"),
-                Some("m1"),
-                &keys(&["m2", "m1"]),
-                true
-            ),
-            vec![
-                (layout::ALL_UNIT_KEY.to_string(), "m1".to_string()),
-                (layout::ALL_UNIT_KEY.to_string(), "m2".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn migration_span_to_per_monitor_distributes_too() {
-        assert_eq!(
-            resolve_migrations(
-                Arrangement::Span,
-                Arrangement::PerMonitor,
-                Some("m1"),
-                Some("m1"),
-                &keys(&["m1", "m2", "m3"]),
-                true
-            ),
-            vec![
-                (layout::ALL_UNIT_KEY.to_string(), "m1".to_string()),
-                (layout::ALL_UNIT_KEY.to_string(), "m2".to_string()),
-                (layout::ALL_UNIT_KEY.to_string(), "m3".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn migration_all_same_to_per_monitor_without_all_unit_no_migration() {
-        assert!(resolve_migrations(
-            Arrangement::AllSame,
-            Arrangement::PerMonitor,
-            Some("m1"),
-            Some("m1"),
-            &keys(&["m1", "m2"]),
-            false
-        )
-        .is_empty());
-    }
-
-    #[test]
-    fn migration_per_monitor_to_all_same_moves_to_all() {
-        // 主屏 → all
-        assert_eq!(
-            resolve_migrations(
-                Arrangement::PerMonitor,
-                Arrangement::Span,
-                Some("m2"),
-                Some("m2"),
-                &keys(&[layout::ALL_UNIT_KEY]),
-                false
-            ),
-            vec![("m2".to_string(), layout::ALL_UNIT_KEY.to_string())]
-        );
-    }
-
-    #[test]
-    fn migration_primary_change_within_per_monitor() {
-        assert_eq!(
-            resolve_migrations(
-                Arrangement::PerMonitor,
-                Arrangement::PerMonitor,
-                Some("m1"),
-                Some("m2"),
-                &keys(&["m1", "m2"]),
-                false
-            ),
-            vec![("m1".to_string(), "m2".to_string())]
-        );
-    }
-
-    #[test]
-    fn migration_same_primary_no_move() {
-        assert!(resolve_migrations(
-            Arrangement::PerMonitor,
-            Arrangement::PerMonitor,
-            Some("m1"),
-            Some("m1"),
-            &keys(&["m1", "m2"]),
-            false
-        )
-        .is_empty());
-        assert!(resolve_migrations(
-            Arrangement::PerMonitor,
-            Arrangement::PerMonitor,
-            None,
-            None,
-            &keys(&["m1", "m2"]),
-            false
-        )
-        .is_empty());
-    }
-
-    #[test]
-    fn migration_span_to_span_never_moves() {
-        assert!(resolve_migrations(
-            Arrangement::Span,
-            Arrangement::Span,
-            Some("m1"),
-            Some("m1"),
-            &keys(&[layout::ALL_UNIT_KEY]),
-            true
-        )
-        .is_empty());
-    }
-
-    #[test]
-    fn merge_source_prefers_primary_when_it_has_current() {
-        let prev = keys(&["m1", "m2"]);
-        let has = |k: &str| k == "m1" || k == "m2";
-        assert_eq!(
-            choose_merge_source(Some("m2"), &prev, has),
-            Some("m2".to_string())
-        );
-    }
-
-    #[test]
-    fn merge_source_falls_back_to_first_non_empty_display() {
-        let prev = keys(&["m2", "m1", "m3"]);
-        let has = |k: &str| k == "m3" || k == "m1";
-        assert_eq!(
-            choose_merge_source(Some("m2"), &prev, has),
-            Some("m1".to_string())
-        );
-    }
-
-    #[test]
-    fn merge_source_none_when_no_display_has_current() {
-        let prev = keys(&["m1", "m2"]);
-        assert_eq!(choose_merge_source(Some("m1"), &prev, |_| false), None);
-    }
-
-    // ── scrub_unit_refs（DR-34 引用失效清理）──────────────────────────────
-
-    #[test]
-    fn scrub_clears_dangling_current_and_cursor_and_filters_bag() {
-        let mut unit = Unit {
-            key: "all".to_string(),
-            current_wallpaper_id: Some("gone".to_string()),
-            active_pool: Some("pool-ok".to_string()),
-            order_cursor: Some("gone".to_string()),
-            bag_remaining: vec!["alive".to_string(), "gone".to_string(), "gone2".to_string()],
-            history: Vec::new(),
-            enabled: true,
-        };
-        let live = |id: &str| id == "alive" || id == "pool-ok"; // 壁纸与池同集判断
-        assert!(scrub_unit_refs(&mut unit, live, live));
-        assert_eq!(unit.current_wallpaper_id, None);
-        assert_eq!(unit.order_cursor, None);
-        assert_eq!(unit.bag_remaining, vec!["alive".to_string()]);
-        assert_eq!(unit.active_pool.as_deref(), Some("pool-ok"));
-    }
-
-    #[test]
-    fn scrub_keeps_live_cursor_and_drops_deleted_pool() {
-        let mut unit = Unit {
-            key: "all".to_string(),
-            current_wallpaper_id: Some("alive".to_string()),
-            active_pool: Some("deleted-pool".to_string()),
-            order_cursor: Some("alive".to_string()),
-            bag_remaining: vec!["alive".to_string()],
-            history: Vec::new(),
-            enabled: true,
-        };
-        let paper_live = |id: &str| id == "alive";
-        let pool_live = |id: &str| id != "deleted-pool";
-        assert!(scrub_unit_refs(&mut unit, paper_live, pool_live));
-        assert_eq!(unit.current_wallpaper_id.as_deref(), Some("alive"));
-        assert_eq!(unit.order_cursor.as_deref(), Some("alive"));
-        assert_eq!(unit.bag_remaining, vec!["alive".to_string()]);
-        assert_eq!(unit.active_pool, None);
-    }
-
-    #[test]
-    fn scrub_noop_returns_false() {
-        let mut unit = Unit {
-            key: "all".to_string(),
-            current_wallpaper_id: Some("alive".to_string()),
-            active_pool: Some("pool".to_string()),
-            order_cursor: Some("alive".to_string()),
-            bag_remaining: vec!["alive".to_string()],
-            history: Vec::new(),
-            enabled: true,
-        };
-        let live = |id: &str| id == "alive" || id == "pool";
-        // 无任何残留需清理 → 返回 false
-        assert!(!scrub_unit_refs(&mut unit, live, live));
-        assert_eq!(unit.current_wallpaper_id.as_deref(), Some("alive"));
-        assert_eq!(unit.active_pool.as_deref(), Some("pool"));
-        assert_eq!(unit.order_cursor.as_deref(), Some("alive"));
-        assert_eq!(unit.bag_remaining, vec!["alive".to_string()]);
-    }
-
-    // ── reconcile_and_align：孤儿单元保留（默认全开模型）────────────────────────
-
-    /// 孤儿单元（已拔屏 / 编排切换不再覆盖）不应被 reconcile 降级 `enabled`，须原样保留。
-    ///
-    /// `reconcile_and_align` 会基于枚举到的真实显示器重建 `layout.unit_displays`，无法在
-    /// 单测中注入"仅含 key_A"的布局；故选用两个绝不可能等于 Windows 显示器 id（形如
-    /// `\\.\DISPLAY1`）的 key `a` / `b`——它们在当前编排下恒为孤儿，从而与测试机显示器
-    /// 数量解耦，稳定断言"孤儿不被降级"。
-    #[test]
-    fn reconcile_keeps_orphan_unit_enabled() {
-        let (handle, _dir) = handle_with_two_wallpapers();
-        // 隔离测试状态：清空数据根残留，仅预置 a / b 两个孤儿单元且全开（默认全开模型）。
-        let mut play = handle.playback.lock().unwrap();
-        play.units.clear();
-        play.ensure_unit("a".to_string()).enabled = true;
-        play.ensure_unit("b".to_string()).enabled = true;
-        drop(play);
-
-        let mut layout = LayoutPlane::default();
-        reconcile_and_align(&handle, Arrangement::PerMonitor, &mut layout);
-
-        let play = handle.playback.lock().unwrap();
-        assert!(play.units.contains_key("a"), "孤儿单元 a 应保留");
-        assert!(play.units["a"].enabled, "孤儿单元 a 不应被降级");
-        assert!(play.units.contains_key("b"), "孤儿单元 b 应保留");
-        assert!(play.units["b"].enabled, "孤儿单元 b 不应被降级");
-    }
-
-    // ── set_layout_units_enabled（测试辅助：批量置位布局单元 enabled）──────────
-
-    /// 构造含两张真实图片壁纸的调度句柄（供 has_rotatable_unit / unit_is_rotatable
-    /// 集成断言）。返回的 TempDir 保持文件存活至测试结束。
-    fn handle_with_two_wallpapers() -> (Arc<SchedulerHandle>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir 创建失败");
-        let cm = Arc::new(
-            ConfigManager::new_in_dir(dir.path().to_path_buf()).expect("配置管理器创建失败"),
-        );
-        // 两张真实存在的图片文件（满足 filter_candidates 的"非 Web + 文件存在"条件）。
-        for (id, name) in [("w1", "w1.jpg"), ("w2", "w2.jpg")] {
-            let path = dir.path().join(name);
-            std::fs::write(&path, b"test").expect("写测试壁纸文件");
-            cm.add_wallpaper(mirrorstar_core::config::WallpaperEntry {
-                id: id.to_string(),
-                file_path: path.to_string_lossy().into_owned(),
-                wallpaper_type: WallpaperType::Image,
-                display_id: None,
-                added_at: "0".to_string(),
-                thumbnail: String::new(),
-                file_size: 4,
-                metadata: None,
-                groups: Vec::new(),
-                normalized_path: String::new(),
-            })
-            .expect("添加测试壁纸");
-        }
-        let desktop = Arc::new(Mutex::new(DesktopIntegrator::new()));
-        let volume = Arc::new(Mutex::new(mirrorstar_core::VolumeControl::new_disabled()));
-        let engine = Arc::new(tokio::sync::Mutex::new(WallpaperEngine::new(
-            desktop.clone(),
-            volume,
-        )));
-        (SchedulerHandle::new(cm, engine, desktop), dir)
-    }
-
-    #[test]
-    fn set_layout_units_enabled_enables_all_keys() {
-        let mut state = PlaybackState::default();
-        // 显式预置一个关闭单元（新单元默认全开，需显式关闭以测试"重新启用"路径）。
-        state.ensure_unit("b".to_string()).enabled = false;
-        assert!(!state.units["b"].enabled);
-        // 布局启用：不存在的新建启用、已存在关闭的重新启用（无副作用：不落盘/不唤醒）。
-        set_layout_units_enabled(&mut state, &["a".to_string(), "b".to_string()]);
-        assert_eq!(state.units.len(), 2);
-        assert!(state.units["a"].enabled);
-        assert!(state.units["b"].enabled);
-    }
-
-    // ── note_manual_set / apply_manual_anchor（手动设壁纸回写单元状态，DR-5 / DR-23）──
-
-    #[test]
-    fn apply_manual_anchor_sets_current_and_reanchors_cursor() {
-        let mut state = PlaybackState::default();
-        apply_manual_anchor(&mut state, "m0", "w5");
-        let unit = &state.units["m0"];
-        assert_eq!(unit.current_wallpaper_id.as_deref(), Some("w5"));
-        assert_eq!(unit.order_cursor.as_deref(), Some("w5"), "游标应锚定该壁纸");
-        assert!(unit.bag_remaining.is_empty(), "洗牌袋应清空（DR-23）");
-    }
-
-    #[test]
-    fn apply_manual_anchor_clears_residual_bag_and_reanchors() {
-        let mut state = PlaybackState::default();
-        // 构造"先前有残留袋 / 陈旧游标"的单元（模拟「下一张」已推进过的状态）。
-        {
-            let unit = state.ensure_unit("m0".to_string());
-            unit.current_wallpaper_id = Some("w_old".to_string());
-            unit.order_cursor = Some("w_old".to_string());
-            unit.bag_remaining = vec!["w1".to_string(), "w2".to_string()];
-            unit.history = vec!["w0".to_string()];
-        }
-        apply_manual_anchor(&mut state, "m0", "w9");
-        let unit = &state.units["m0"];
-        assert_eq!(unit.current_wallpaper_id.as_deref(), Some("w9"));
-        assert_eq!(unit.order_cursor.as_deref(), Some("w9"), "陈旧游标应被重锚");
-        assert!(unit.bag_remaining.is_empty(), "残留袋应清空（DR-23）");
-        // 历史栈不写——保持既有「上一张」语义不变。
-        assert_eq!(
-            unit.history,
-            vec!["w0".to_string()],
-            "apply_manual_anchor 不应改动历史栈"
-        );
-    }
-
-    #[test]
-    fn layout_units_enabled_yields_rotatable_and_disabled_unit_excluded() {
-        let (handle, _dir) = handle_with_two_wallpapers();
-        // 清空可能来自 data_root 的残留，隔离测试状态（只读，不落盘）。
-        handle.playback.lock().unwrap().units.clear();
-
-        let layout = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("a"));
-        // 单元默认全关 → 无可轮换单元。
-        assert!(!has_rotatable_unit(&handle, &layout));
-
-        // 联动启用两个布局单元 → 池 ≥2 张时判定可轮换。
-        {
-            let mut play = handle.playback.lock().unwrap();
-            set_layout_units_enabled(&mut play, &["a".to_string(), "b".to_string()]);
-        }
-        assert!(has_rotatable_unit(&handle, &layout));
-        assert!(unit_is_rotatable(&handle, "a"));
-        assert!(unit_is_rotatable(&handle, "b"));
-
-        // 单独关闭 b → 该单元不参与；其余开启单元（a）仍参与 → 全局仍可触发。
-        {
-            let mut play = handle.playback.lock().unwrap();
-            play.units.get_mut("b").unwrap().enabled = false;
-        }
-        assert!(!unit_is_rotatable(&handle, "b"), "被关闭单元不应参与轮换");
-        assert!(unit_is_rotatable(&handle, "a"), "其它开启单元仍应参与");
-        assert!(has_rotatable_unit(&handle, &layout));
-
-        // 全关 → 皆不参与，全局不再可触发。
-        {
-            let mut play = handle.playback.lock().unwrap();
-            play.units.get_mut("a").unwrap().enabled = false;
-        }
-        assert!(!has_rotatable_unit(&handle, &layout));
-        assert!(!unit_is_rotatable(&handle, "a"));
-        assert!(!unit_is_rotatable(&handle, "b"));
-    }
-
-    // ── 原子交换互斥标志（ATOMIC_SWAP_IN_PROGRESS）测试 ─────────────
-
-    /// 串行化读写全局 `ATOMIC_SWAP_IN_PROGRESS` 的测试。
-    ///
-    /// 该标志是进程级全局静态量，cargo test 默认多线程并行执行；若多个测试同时
-    /// 置位/复位会互相干扰。所有操作该标志的测试必须先获取此锁，保证同一时刻
-    /// 只有一个测试读写全局标志。guard 的 RAII Drop 在测试结束（含 panic）时自动
-    /// 复位，与锁配合确保不污染后续测试。
-    static ATOMIC_SWAP_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    /// 测试 a：`AtomicSwapInProgressGuard` 置位/复位。
-    ///
-    /// guard 存活期间 `atomic_swap_in_progress()`（state.rs 的只读查询函数）为 true；
-    /// guard drop 后为 false。
-    #[test]
-    fn test_atomic_swap_guard_sets_and_resets_flag() {
-        let _lock = ATOMIC_SWAP_TEST_LOCK.lock().unwrap();
-        // 进入时标志应为 false（上一测试经 guard Drop 复位；并行场景由锁串行化保证）。
-        assert!(
-            !crate::state::atomic_swap_in_progress(),
-            "进入测试时全局标志应为 false"
-        );
-        {
-            let _guard = AtomicSwapInProgressGuard::new();
-            assert!(
-                crate::state::atomic_swap_in_progress(),
-                "guard 存活期间标志应为 true"
-            );
-        }
-        assert!(
-            !crate::state::atomic_swap_in_progress(),
-            "guard drop 后标志应复位为 false"
-        );
-    }
-
-    /// 测试 a（panic 路径）：guard 的 Drop 保证 panic 展开时同样自动复位，
-    /// 不残留 true 卡死后续全屏处置。
-    #[test]
-    fn test_atomic_swap_guard_resets_flag_on_panic() {
-        let _lock = ATOMIC_SWAP_TEST_LOCK.lock().unwrap();
-        let result = std::panic::catch_unwind(|| {
-            let _guard = AtomicSwapInProgressGuard::new();
-            assert!(crate::state::atomic_swap_in_progress());
-            panic!("模拟原子交换路径中途 panic");
-        });
-        assert!(result.is_err(), "闭包应因模拟 panic 返回 Err");
-        assert!(
-            !crate::state::atomic_swap_in_progress(),
-            "guard Drop 应保证 panic 展开后自动复位"
-        );
-    }
-
-    /// 测试 b：跳过决策判定条件。
-    ///
-    /// state.rs 的 `terminate_all_fast_blocking` / `resume_all_fast_blocking` 在
-    /// `atomic_swap_in_progress()` 为 true 时跳过本次全屏终止/恢复并 warn 返回 None
-    /// （与"锁忙跳过"语义一致，调用方不更新状态，事件会重复触发）。本测试验证该
-    /// 判定条件的置位/复位行为：guard 存活期间为 true（跳过分支命中），drop 后为
-    /// false（跳过分支不命中）。两函数本体因 SHARED_ENGINE 全局未设置（非测试
-    /// 环境）无法直接调用，跳过分支的判定条件即 `atomic_swap_in_progress()` 的返回值。
-    #[test]
-    fn test_atomic_swap_flag_skip_decision() {
-        let _lock = ATOMIC_SWAP_TEST_LOCK.lock().unwrap();
-        // 未置位：跳过分支不命中，继续走正常路径。
-        assert!(!crate::state::atomic_swap_in_progress());
-        let guard = AtomicSwapInProgressGuard::new();
-        // 置位期间：跳过分支命中（两函数检测到 true 时 warn 并返回 None）。
-        assert!(crate::state::atomic_swap_in_progress());
-        drop(guard);
-        // 复位后：跳过分支不再命中。
-        assert!(!crate::state::atomic_swap_in_progress());
-    }
-
-    /// 测试 c：计数语义——并发交换必须全部结束才复位为 false。
-    ///
-    /// 手动设壁纸与轮播可能在不同显示器并发交换：先结束的守卫不能把仍在进行的交换
-    /// 误标为"已结束"。guard A/B 同时存活 → 计数 2（true）；drop A → 计数 1（仍 true）；
-    /// drop B → 计数 0（false）。
-    #[test]
-    fn test_atomic_swap_flag_counts_concurrent_swaps() {
-        let _lock = ATOMIC_SWAP_TEST_LOCK.lock().unwrap();
-        assert!(!crate::state::atomic_swap_in_progress());
-        let guard_a = AtomicSwapInProgressGuard::new();
-        let guard_b = AtomicSwapInProgressGuard::new();
-        assert!(
-            crate::state::atomic_swap_in_progress(),
-            "两个守卫同时存活时计数应 > 0"
-        );
-        drop(guard_a);
-        assert!(
-            crate::state::atomic_swap_in_progress(),
-            "仅 drop 一个守卫后仍有交换进行中，应保持 true"
-        );
-        drop(guard_b);
-        assert!(
-            !crate::state::atomic_swap_in_progress(),
-            "全部守卫 drop 后计数归零，应复位为 false"
-        );
-    }
-
-    // ── prev_wallpaper（上一张回退，边界 1/3/8/9）测试 ──────────────────
-    //
-    // 循环主体提取为 `pop_history_until_applied`（apply 注入闭包），单测用假 apply
-    // 覆盖边界语义，无需构造 Tauri App。历史依据：测试中构造真实 Wry App
-    // （`tauri::Builder::default().build(...)`）或 `tauri::test::mock_app()` 都会
-    // 单态化 Builder::build 海量代码，触发 rustc 1.98 LLVM 优化 ICE（write.rs:847）
-    // 且产物加载即崩 0xc0000139，故不构造 App、直接测循环主体。
-    // "目标已删除"在真实路径由 `apply_wallpaper_to_unit` 的 `get_wallpaper` 短路
-    // （warn "轮换目标壁纸已不存在，跳过" → `UnitApplyResult::Failed`）体现；循环层
-    // 统一抽象为 "Failed（真失败）继续 pop、Busy（瞬时忙碌）恢复入栈返回 None"。
-
-    #[tokio::test]
-    async fn prev_wallpaper_empty_history_returns_none() {
-        let (handle, _dir) = handle_with_two_wallpapers();
-        // 隔离测试状态（清除可能来自 data_root 的残留 playback）。
-        {
-            let mut play = handle.playback.lock().unwrap();
-            play.units.clear();
-            play.ensure_unit("a".to_string());
-        }
-
-        let result = pop_history_until_applied(&handle.playback, "a", |_t| async move {
-            UnitApplyResult::Failed
-        })
-        .await;
-        assert!(result.is_none(), "无历史时应返回 None（无上一张）");
-
-        // 无副作用：历史保持空、current 不变
-        let play = handle.playback.lock().unwrap();
-        assert!(play.units["a"].history.is_empty());
-        assert!(play.units["a"].current_wallpaper_id.is_none());
-    }
-
-    #[tokio::test]
-    async fn prev_wallpaper_pops_lifo_and_continues_after_deleted() {
-        let (handle, _dir) = handle_with_two_wallpapers();
-        {
-            let mut play = handle.playback.lock().unwrap();
-            play.units.clear();
-            // 按消费时间序入栈：oldest → middle → newest（栈顶 = newest）
-            let unit = play.ensure_unit("a".to_string());
-            unit.history = vec!["oldest".into(), "middle".into(), "newest".into()];
-        }
-
-        let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
-        let attempts_cb = attempts.clone();
-        let result = pop_history_until_applied(&handle.playback, "a", move |t| {
-            let attempts = attempts_cb.clone();
-            async move {
-                attempts.lock().unwrap_or_else(|e| e.into_inner()).push(t);
-                UnitApplyResult::Failed // 全部 apply 失败（含目标已删除）→ 继续 pop
-            }
-        })
-        .await;
-        assert!(result.is_none(), "目标全部失败 → 回退 None");
-
-        // 后入先出：newest → middle → oldest 逐个被尝试（均失败跳过继续）
-        assert_eq!(
-            *attempts.lock().unwrap(),
-            vec!["newest", "middle", "oldest"],
-            "应后入先出弹出，且跳过失败目标继续 pop"
-        );
-        // prev 消费即不放回：栈已全部弹出
-        let play = handle.playback.lock().unwrap();
-        assert!(play.units["a"].history.is_empty());
-    }
-
-    #[tokio::test]
-    async fn prev_wallpaper_skips_failed_then_tries_existing() {
-        let (handle, _dir) = handle_with_two_wallpapers();
-        {
-            let mut play = handle.playback.lock().unwrap();
-            play.units.clear();
-            // 栈顶 = deleted（apply 失败 / 已删除 → 跳过）；栈底 = w1（apply 成功）。
-            // Vec::pop 自尾部弹出：vec![底, 顶] = vec!["w1", "deleted"]。
-            let unit = play.ensure_unit("a".to_string());
-            unit.history = vec!["w1".into(), "deleted".into()];
-        }
-
-        let result = pop_history_until_applied(&handle.playback, "a", |t| async move {
-            if t == "w1" {
-                UnitApplyResult::Applied
-            } else {
-                UnitApplyResult::Failed
-            }
-        })
-        .await;
-        assert_eq!(result.as_deref(), Some("w1"), "跳过失败目标后命中可用目标");
-        let play = handle.playback.lock().unwrap();
-        assert!(play.units["a"].history.is_empty());
-    }
-
-    #[tokio::test]
-    async fn prev_wallpaper_busy_restores_entry_and_returns_none() {
-        let (handle, _dir) = handle_with_two_wallpapers();
-        {
-            let mut play = handle.playback.lock().unwrap();
-            play.units.clear();
-            let unit = play.ensure_unit("a".to_string());
-            unit.history = vec!["w1".into()];
-        }
-
-        // 全部 apply 返回 Busy（显示器被并发换图占用，瞬时态）→ 不吞历史：
-        // 条目恢复入栈、返回 None（本次无上一张，稍后重试仍可命中）。
-        let result =
-            pop_history_until_applied(
-                &handle.playback,
-                "a",
-                |_t| async move { UnitApplyResult::Busy },
-            )
-            .await;
-        assert!(result.is_none(), "Busy 时应返回 None（无上一张）");
-
-        let play = handle.playback.lock().unwrap();
-        assert_eq!(
-            play.units["a"].history,
-            vec!["w1".to_string()],
-            "Busy 不应吞掉历史条目，应恢复入栈待重试"
-        );
-    }
-
-    #[tokio::test]
-    async fn prev_wallpaper_applied_consumes_only_top_entry() {
-        let (handle, _dir) = handle_with_two_wallpapers();
-        {
-            let mut play = handle.playback.lock().unwrap();
-            play.units.clear();
-            let unit = play.ensure_unit("a".to_string());
-            unit.history = vec!["w1".into(), "w2".into()]; // 栈顶 = w2
-        }
-
-        // 第一次尝试：w2 命中（Applied）→ 仅消费 w2；w1 仍留在栈内可后续回退。
-        let result = pop_history_until_applied(&handle.playback, "a", |t| async move {
-            if t == "w2" {
-                UnitApplyResult::Applied
-            } else {
-                UnitApplyResult::Failed
-            }
-        })
-        .await;
-        assert_eq!(result.as_deref(), Some("w2"));
-        let play = handle.playback.lock().unwrap();
-        assert_eq!(play.units["a"].history, vec!["w1".to_string()]);
-    }
-
-    /// 源标记回归测试（沿用 ST-006 / include_str! 先例：构造真实 Tauri App 会触发
-    /// LLVM ICE / 0xc0000139）。锁定"连续 prev 不再震荡"的关键约束：
-    /// ① prev 的 apply 以 `record_history = false` 调用（不把正在离开的壁纸压栈）；
-    /// ② 旋转类路径（boot Restore / 定时与手动 next 的 sample）以 `true` 调用（旧壁纸
-    ///    入栈成为"上一张"候选）；
-    /// ③ 入栈动作被 `record_history &&` 门控（三者任一被误删都会破坏逐级回退语义）。
-    #[test]
-    fn prev_does_not_record_history_to_avoid_double_click_oscillation() {
-        let src = include_str!("scheduler.rs");
-        // prev 路径传 false
-        assert!(
-            src.contains(
-                "apply_wallpaper_to_unit(self, plane, key, &t, /* record_history = */ false, app)"
-            ),
-            "prev 回退必须用 record_history=false（不把离开的壁纸再入栈，否则连续 prev 震荡）"
-        );
-        // 旋转类调用方传 true
-        assert!(
-            src.contains("apply_wallpaper_to_unit(&handle, layout, &key, &id, /* record_history = */ true, app)"),
-            "boot Restore 路径应记录历史（true）"
-        );
-        assert!(
-            src.contains("apply_wallpaper_to_unit(&handle, layout, key, &target, /* record_history = */ true, app)"),
-            "轮换/手动 next 的 sample 路径应记录历史（true）"
-        );
-        // 入栈被 record_history 门控
-        assert!(
-            src.contains("if record_history && u.current_wallpaper_id"),
-            "入栈必须以 record_history 门控（否则 prev 也会入栈）"
-        );
-    }
-
-    // ── 纯净壁纸模式轮换抑制契约（DR-9 Layer 2）────────────────────────────
-
-    /// DR-9 Layer 2：轮换排期处、到点前复核处、手动"下一张"分支与活跃池切换
-    /// 立即换图分支四处门控均须含纯模式判断，使模式运行期间既不安排、也不触达
-    /// 定时轮换，且手动换图 / 切池换图亦被抑制。
-    #[test]
-    fn rotation_gates_check_pure_mode() {
-        let source = include_str!("scheduler.rs");
-        // 运行期拼接搜索串，避免 include_str! 把测试自身的字面量计入匹配
-        let schedule_gate = [
-            "let suppressed = mirrorstar_core::pure_mode::",
-            "is_active() || {",
-        ]
-        .join("");
-        let recheck_gate = [
-            "let suppressed_now = mirrorstar_core::pure_mode::",
-            "is_active() || {",
-        ]
-        .join("");
-        let manual_gate = ["if mirrorstar_core::pure_mode::", "is_active() {"].join("");
-        let needle = ["mirrorstar_core::pure_mode::", "is_active()"].join("");
-
-        // 三处门控写法各异，逐处校验精确上下文（防止统计次数时被同形重复写法蒙混）。
-        assert!(
-            source.contains(&schedule_gate),
-            "轮换排期处应含门控上下文 {schedule_gate}"
-        );
-        assert!(
-            source.contains(&recheck_gate),
-            "到点前复核处应含门控上下文 {recheck_gate}"
-        );
-        assert!(
-            source.contains(&manual_gate),
-            "手动『下一张』分支应含门控上下文 {manual_gate}"
-        );
-
-        // 数量契约：恰好四处轮换门控（排期 / 到点复核 / 手动下一张 / 切池立即换图）。
-        let count = source.matches(&needle).count();
-        assert_eq!(
-            count, 4,
-            "排期处、到点前复核处、手动『下一张』与活跃池切换换图四处轮换门控均应含 {needle}，实际出现 {count} 次"
-        );
-    }
-
-    // ── 多屏排列切换即时重建 ───────────────────────────────────────
-
-    #[test]
-    fn arrangement_changed_short_circuits_on_same_value() {
-        // 同值排列不触发重建（避免无谓重建 / 闪屏）；异值触发。
-        assert!(!arrangement_changed(Arrangement::Span, Arrangement::Span));
-        assert!(!arrangement_changed(
-            Arrangement::PerMonitor,
-            Arrangement::PerMonitor
-        ));
-        assert!(!arrangement_changed(
-            Arrangement::AllSame,
-            Arrangement::AllSame
-        ));
-        assert!(arrangement_changed(
-            Arrangement::PerMonitor,
-            Arrangement::Span
-        ));
-        assert!(arrangement_changed(
-            Arrangement::AllSame,
-            Arrangement::PerMonitor
-        ));
-    }
-
-    #[test]
-    fn stale_renderer_displays_returns_uncovered_ids() {
-        let layout = layout_with(Arrangement::PerMonitor, &["a", "b"], Some("a"));
-        // c 不在新布局覆盖范围内 → stale。
-        let active = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        assert_eq!(
-            stale_renderer_displays(&active, &layout),
-            vec!["c".to_string()]
-        );
-        // 全部被覆盖 → 无 stale（排列切换时通常如此，不产生多余关闭）。
-        let covered = vec!["a".to_string(), "b".to_string()];
-        assert!(stale_renderer_displays(&covered, &layout).is_empty());
-    }
-
-    #[test]
-    fn stale_renderer_displays_all_stale_on_empty_layout() {
-        // 新布局无任何单元（无显示器）→ 全部活跃渲染器均 stale。
-        let layout = layout_with(Arrangement::Span, &[], None);
-        let active = vec!["a".to_string()];
-        assert_eq!(
-            stale_renderer_displays(&active, &layout),
-            vec!["a".to_string()]
-        );
-    }
-
-    // ── 显示器热插拔检测 ───────────────────────────────────────────
-
-    #[test]
-    fn display_set_changed_ignores_order_but_detects_add_remove_swap() {
-        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
-        let base = ids(&["d1", "d2"]);
-
-        // 相同集合（含顺序不同）→ 不视为变化（同值短路）。
-        assert!(!display_set_changed(&base, &ids(&["d1", "d2"])));
-        assert!(!display_set_changed(&base, &ids(&["d2", "d1"])));
-
-        // 新增 / 删除 → 变化。
-        assert!(display_set_changed(&base, &ids(&["d1", "d2", "d3"])));
-        assert!(display_set_changed(&ids(&["d1", "d2", "d3"]), &base));
-
-        // 数量不变但 id 变化（换屏）→ 变化。
-        assert!(display_set_changed(&base, &ids(&["d1", "d9"])));
-
-        // 空 ↔ 非空。
-        assert!(display_set_changed(&[], &base));
-        assert!(display_set_changed(&base, &[]));
-        assert!(!display_set_changed(&[], &[]));
-    }
-
-    /// 最小测试渲染器（无窗口，`hwnd() = None` 跳过 WorkerW 嵌入），用于驱动引擎侧
-    /// 渲染器注册 / 关闭，验证排列切换重建后的渲染器集合。
-    struct TestRenderer {
-        state: mirrorstar_core::wallpaper::WallpaperState,
-    }
-
-    impl TestRenderer {
-        fn new() -> Self {
-            Self {
-                state: mirrorstar_core::wallpaper::WallpaperState::Playing,
-            }
-        }
-    }
-
-    impl WallpaperRenderer for TestRenderer {
-        fn play(&mut self) -> Result<(), MirrorStarError> {
-            self.state = mirrorstar_core::wallpaper::WallpaperState::Playing;
-            Ok(())
-        }
-        fn pause(&mut self) -> Result<(), MirrorStarError> {
-            self.state = mirrorstar_core::wallpaper::WallpaperState::Paused;
-            Ok(())
-        }
-        fn resume(&mut self) -> Result<(), MirrorStarError> {
-            self.state = mirrorstar_core::wallpaper::WallpaperState::Playing;
-            Ok(())
-        }
-        fn set_position(
-            &mut self,
-            _x: i32,
-            _y: i32,
-            _w: i32,
-            _h: i32,
-        ) -> Result<(), MirrorStarError> {
-            Ok(())
-        }
-        fn terminate(&mut self) -> Result<(), MirrorStarError> {
-            self.state = mirrorstar_core::wallpaper::WallpaperState::Terminated;
-            Ok(())
-        }
-        fn hwnd(&self) -> Option<windows::Win32::Foundation::HWND> {
-            None
-        }
-        fn state(&self) -> mirrorstar_core::wallpaper::WallpaperState {
-            self.state
-        }
-    }
-
-    /// 排列切换重建的渲染器集合侧写：`close_stale_renderers` 只关闭"不再属于新布局"
-    /// 的渲染器，保留仍在布局内的渲染器。
-    ///
-    /// 直接驱动引擎侧辅助函数，不构造 Tauri App——本模块既有说明：构造 App 会单态化
-    /// `Builder::build` 海量代码，触发 rustc LLVM 优化 ICE（write.rs:847）且产物加载
-    /// 即崩 0xc0000139。`apply_wallpaper_to_unit` 的"按单元重新应用"路径依赖 App 与
-    /// 真实渲染器构建，此处以纯函数 `stale_renderer_displays` + 引擎关闭行为等价覆盖。
-    #[tokio::test]
-    async fn close_stale_renderers_closes_only_uncovered() {
-        let (handle, _dir) = handle_with_two_wallpapers();
-        {
-            let mut engine = handle.engine.lock().await;
-            for id in ["a", "b"] {
-                let source = WallpaperSource::File(format!("/test/{id}.mp4"));
-                engine
-                    .embed_and_register_renderer(
-                        Box::new(TestRenderer::new()),
-                        id,
-                        &source,
-                        WallpaperType::Video,
-                    )
-                    .expect("注册测试渲染器");
-            }
-            assert!(engine.has_wallpaper("a"));
-            assert!(engine.has_wallpaper("b"));
-        }
-
-        // 新布局仅覆盖 a（b 不再属于新布局）→ 仅 b 的渲染器应被关闭。
-        let layout = layout_with(Arrangement::PerMonitor, &["a"], Some("a"));
-        close_stale_renderers(&handle, &layout).await;
-
-        let engine = handle.engine.lock().await;
-        assert!(engine.has_wallpaper("a"), "仍属于新布局的渲染器应保留");
-        assert!(!engine.has_wallpaper("b"), "不再属于新布局的渲染器应被关闭");
-    }
-}
+mod tests;

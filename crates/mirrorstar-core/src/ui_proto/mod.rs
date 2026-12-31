@@ -27,6 +27,7 @@
 
 pub mod command_data;
 pub mod error_code;
+pub mod events;
 pub mod framing;
 pub mod message;
 

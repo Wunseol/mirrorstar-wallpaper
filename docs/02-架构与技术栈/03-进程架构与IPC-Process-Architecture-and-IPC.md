@@ -173,9 +173,12 @@ fn ensure_single_instance() -> bool {
 - **通信方式**：与壳进程通过 `mirrorstar-core::ui_proto` 的 **NDJSON 行协议 over stdio** 通信，消息类型 `Hello` / `Request` / `Response` / `Event` / `Control`
 - **职责边界**：仅负责界面呈现与用户交互（壁纸库展示、设置面板、拖放、搜索、虚拟化网格、四类预览）；**不复制业务逻辑、不直接读写配置文件**，所有业务经 `Request` 转发至壳侧处理
 - **生命周期**：按需启动 → 握手（`Hello`）→ 关闭主窗口立即退出 / 托盘隐藏后按空闲超时（默认 300s，环境变量 `MIRRORSTAR_UI_IDLE_TIMEOUT_SECS`）退出回收内存 → 再次请求可重新拉起；**同一时刻至多一个实例**
+- **冷启动握手不持锁（SD-34）**：`UiProcessManager` 槽位为 `Stopped` / `Starting{pid, cancelled}` / `Running` 状态机——仅 spawn 与状态登记短暂持锁，最长 10s 的 `Hello` 握手在锁外分片轮询执行（100ms 分片检查 `shutdown()` 取消位）。`is_running` / `running_pid` / `send` 等只读查询只短暂加锁，不会被慢冷启动阻塞托盘主线程或事件转发线程；`Starting` 阶段 `is_running=false`（事件惰性丢弃，不写入未完成握手的管道）、`running_pid` 已返回子进程 pid 供前台授权；并发 `ensure_running` 在 `Condvar` 上等待占位落地后复用同一实例，仍保证至多一个实例；spawn 失败或握手期间被 `shutdown()` 取消时回落 `Stopped` 并回收子进程。
 - **用户主动唤起时置前聚焦**：托盘 / 菜单 / 二次启动触发的显示、还原、置前会调用 `SetForegroundWindow`（壳侧先 `AllowSetForegroundWindow(ui_pid)`），使任务栏按钮恢复「一次点击最小化、再一次还原」；受 Windows 前台锁限制时仅记日志。纯净模式等非用户主动场景仍禁止抢前台；窗口标题保持"镜星壁纸"，被全屏检测按标题精确排除
 - **网格与预览**：原生 Slint 虚拟化壁纸网格（固定卡尺寸 + 固定列数，仅实例化可见区间 ±2 行缓冲）；缩略图按本地文件路径直读（不经 IPC 传字节）；图片/GIF 自绘，视频在 UI 进程内 spawn mpv 子窗口，网页按需创建临时 WebView2 子窗口（关闭后 `msedgewebview2.exe` 计数回落 0）
 - **事件转发**：壳侧事件桥以 `bridge::FORWARDED_EVENTS`（15 个：壁纸增/删/更新、缩略图失败、源缺失、状态变更、轮换、加载、GIF 超大、配置变更、配置加载错误、桌面状态、音频禁用、显示器热插拔、单元状态刷新 `units-changed`）为唯一事实来源，仅在 UI 进程运行时惰性转发为 `Event`（无 UI 进程时零开销、零报错）
+- **启动期一次性通知（SD-13）**：UI 子进程按需拉起，启动期 emit 的 `audio-disabled` / `config-load-error` 在 UI 未运行时即丢失；壳侧将其持久化到 `AppState`（音频降级标记 + 最近 8 条配置错误报文），UI 启动快照额外调用 `get_startup_notices` 补拉并禁用音量控件 / 弹出对应 Toast；配置错误报文读取时一次性 drain，避免下次重开窗口重复弹出
+- **启动快照口径补齐（SD-35 / SD-36）**：启动快照全部就绪（首次显示门打开）后，UI 按运行期同口径（`selected_display` / 排列语义）补查一次 `get_wallpaper_state`，修复启动请求发出时目标显示器尚未算出而固定传 `null` 的偏差；交互模式为引擎运行态（非持久化配置），新增 `get_interaction_mode` 命令并纳入 UI 启动快照（`STARTUP_SNAPSHOT_COUNT`），UI 进程空闲回收 / 关闭重开后开关不再复位为关
 
 ### 1.4 COM 初始化策略
 
@@ -242,7 +245,7 @@ ComGuard::new() // CoInitializeEx(None, COINIT_APARTMENTTHREADED)
 18. **`SchedulerHandle::new()`** — 构造轮换调度器共享句柄，存入 `SHARED_SCHEDULER`
 19. **`AppState` 构造** — 组装 config_manager / wallpaper_engine / desktop / scheduler / 托盘状态
 20. **自定义 Tokio runtime** — `worker_threads(2)` + 512KB 栈 + 8 个 blocking 线程，`tauri::async_runtime::set(handle)`
-21. **`liveness_watchdog`** — 必须在 `async_runtime::set()` **之后**启动（5s 采样 / 1.3s 确认 / 60s 冷却）
+21. **`liveness_watchdog`** — 必须在 `async_runtime::set()` **之后**启动（5s 采样 / 1.3s 确认 / 退避冷却 60s→5min→15min）
 
 **Phase 2：Tauri Builder + setup**
 

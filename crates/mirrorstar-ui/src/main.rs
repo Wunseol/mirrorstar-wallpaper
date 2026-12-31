@@ -44,9 +44,9 @@ use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, DataTransfer, Image, ModelRc, SharedString, VecModel};
 
-use mirrorstar_core::config::settings::{AppConfig, Arrangement, RotationConfig};
-use mirrorstar_core::config::{DisplayInfo, Pool, WallpaperEntry, WallpaperType};
-use mirrorstar_core::ui_proto::{ControlAction, UiEvent};
+use mirrorstar_core::config::settings::{Arrangement, RotationConfig};
+use mirrorstar_core::config::{DisplayInfo, WallpaperEntry, WallpaperType};
+use mirrorstar_core::ui_proto::{events, ControlAction, UiEvent};
 use mirrorstar_core::wallpaper::{ScalingMode, WallpaperState};
 use serde_json::{json, Value};
 
@@ -74,7 +74,7 @@ mod window_pos;
 use grid::{GridGeometry, GridWindow};
 use protocol::{log, read_hello, slint_dispatch, spawn_reader, validate_hello, UiClient};
 use settings::PatchQueue;
-use store::{AppStore, AppView, UnitStateView};
+use store::{AppStore, AppView};
 use thumbs::ThumbPlan;
 
 // 卡片状态（与 `ui/main.slint` 的 `CardData.state` 一一对应）。
@@ -91,8 +91,8 @@ const DRAG_GHOST_OPACITY: f32 = 0.85;
 /// 项目仓库地址：关于面板「项目仓库」链接的唯一来源。
 const REPO_URL: &str = "https://github.com/Wunseol/mirrorstar-wallpaper";
 
-/// 启动快照数量：必须与 run() 中 fetch_startup_snapshot 调用数一致。
-const STARTUP_SNAPSHOT_COUNT: usize = 9;
+/// 启动快照数量：必须与 run() 中启动快照调用数一致（含 `fetch_startup_notices`）。
+const STARTUP_SNAPSHOT_COUNT: usize = 11;
 
 /// 首次可见性门：启动快照全部完成前不显示窗口，避免半成品首帧。
 struct StartupGate {
@@ -401,6 +401,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &add_job,
                 );
                 client.report_visibility(true);
+                // SD-35：启动快照 `get_wallpaper_state` 请求发出时 selected_display 尚未由
+                // config / displays 快照算出（传 null）；数据全部就绪后再按运行期同口径补查
+                // 一次，保证 PerMonitor 多屏暂停态显示与运行期一致。
+                fetch_playback_state(&client, &store, &gstate, &ui_weak);
             }
         })
     };
@@ -504,6 +508,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None,
         Arc::clone(&startup_done),
     );
+    // SD-36：交互模式为引擎运行态（非持久化配置），UI 进程重启后启动快照补拉。
+    fetch_startup_snapshot(
+        &client,
+        "get_interaction_mode",
+        &store,
+        &gstate,
+        &ui_weak,
+        apply_interaction_mode_value,
+        None,
+        Arc::clone(&startup_done),
+    );
+    // SD-13：启动期一次性通知（音频降级 / 配置加载失败）——UI 子进程按需拉起，
+    // 启动期 emit 的事件在 UI 未运行时已丢失，启动快照补拉并补齐禁用态与 Toast。
+    fetch_startup_notices(&client, &store, &ui_weak, Arc::clone(&startup_done));
 
     // 启动快照响应丢失时不能永久隐藏主窗口：2s 后强制打开就绪门。
     {
@@ -564,25 +582,55 @@ fn install_handlers(
             after_store_change(&ui, &store, &gstate);
 
             match name.as_str() {
-                "wallpaper-state-changed" => {
+                events::WALLPAPER_STATE_CHANGED => {
                     bump_playback_refresh(&ui);
                 }
-                "wallpaper-rotated" => {
+                events::WALLPAPER_ROTATED => {
                     bump_playback_refresh(&ui);
-                    let rotated = ui.get_rotated_toast_token();
-                    ui.set_rotated_toast_token(rotated.saturating_add(1));
+                    // SD-49：仅自动轮换弹「已自动切换壁纸」；手动下一张 / 上一张 /
+                    // 切换活跃池 / 开机恢复的来源为 manual / boot，不弹自动切换提示。
+                    let source = event
+                        .data
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("auto");
+                    if source == "auto" {
+                        let rotated = ui.get_rotated_toast_token();
+                        ui.set_rotated_toast_token(rotated.saturating_add(1));
+                    }
                 }
-                // 配置变更：壳侧发空负载，全量回填设置快照（含 arrangement / rotation / 池 / 单元）。
-                "config-changed" | "config-load-error" => {
-                    fetch_settings_snapshot(&client_for_events, &store, &gstate, &ui_weak);
-                }
-                // 排列迁移/布局重建（`units-changed`）或显示器热插拔（`displays-changed`）：
-                // 后端单元集合可能已变化，重拉单元状态，避免单元行继续显示迁移前/默认停用状态。
-                "units-changed" | "displays-changed" => {
+                // SD-02：删除壁纸后壳侧关闭对应渲染器并可能立即补位，刷新播放态与单元状态。
+                events::WALLPAPER_REMOVED => {
+                    bump_playback_refresh(&ui);
                     fetch_unit_states(&client_for_events, &store, &gstate, &ui_weak);
                 }
+                // 配置变更：壳侧发空负载，全量回填设置快照（含 arrangement / rotation / 池 / 单元）。
+                events::CONFIG_CHANGED | events::CONFIG_LOAD_ERROR => {
+                    fetch_settings_snapshot(&client_for_events, &store, &gstate, &ui_weak);
+                    // SD-42：外部编辑 wallpapers.toml 热重载后壳侧同样只发 config-changed，
+                    // 一并重拉壁纸库，避免 UI 壁纸库停留在旧快照。
+                    fetch_snapshot(
+                        &client_for_events,
+                        "get_wallpapers",
+                        &store,
+                        &gstate,
+                        &ui_weak,
+                        apply_wallpapers_value,
+                    );
+                }
+                // 排列迁移/布局重建（`units-changed`）：后端单元集合可能已变化，重拉单元状态，
+                // 避免单元行继续显示迁移前/默认停用状态。
+                events::UNITS_CHANGED => {
+                    fetch_unit_states(&client_for_events, &store, &gstate, &ui_weak);
+                }
+                // SD-26：显示器拓扑变化后后端会清理缩放映射孤儿键并更新配置，
+                // 重拉完整设置快照回填 `scaling_modes`（含单元状态），避免 UI 内存
+                // 裁剪后的旧映射再整表写回覆盖配置。
+                events::DISPLAYS_CHANGED => {
+                    fetch_settings_snapshot(&client_for_events, &store, &gstate, &ui_weak);
+                }
                 // 桌面（WorkerW）状态（v16-C-007）：ok=true 恢复并刷新按钮；ok=false 启动轮询补救。
-                "desktop-status-changed" => {
+                events::DESKTOP_STATUS_CHANGED => {
                     let ok = event
                         .data
                         .get("ok")
@@ -1185,6 +1233,58 @@ fn fetch_playback_state(
     );
 }
 
+/// 拉取启动期一次性通知（SD-13）：补齐音频禁用态并弹出丢失的启动提示。
+///
+/// 与 [`fetch_startup_snapshot`] 同属启动批次：无论成功 / 解析失败 / 发送失败都
+/// 恰好触发一次 `completion`，避免首次显示门永久等待。
+fn fetch_startup_notices(
+    client: &Arc<UiClient>,
+    store: &Arc<Mutex<AppStore>>,
+    ui_weak: &slint::Weak<MainWindow>,
+    completion: Arc<dyn Fn() + Send + Sync>,
+) {
+    let store_cb = Arc::clone(store);
+    let ui_weak_cb = ui_weak.clone();
+    let completion_cb = completion.clone();
+    let outcome = client.request("get_startup_notices", Value::Null, move |result| {
+        if let Ok(value) = result {
+            let audio_disabled = value
+                .get("audio_disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let config_load_errors: Vec<String> = value
+                .get("config_load_errors")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if audio_disabled {
+                lock(&store_cb).apply_audio_disabled();
+            }
+            if let Some(ui) = ui_weak_cb.upgrade() {
+                if audio_disabled {
+                    show_toast(
+                        &ui,
+                        crate::settings::TOAST_INFO,
+                        "未检测到音频设备，视频壁纸将无声播放",
+                    );
+                }
+                for message in config_load_errors {
+                    show_toast(&ui, crate::settings::TOAST_ERROR, message);
+                }
+            }
+        }
+        completion_cb();
+    });
+    if outcome.is_err() {
+        completion();
+    }
+}
+
 /// 发起一条快照请求：成功后解析并落到状态仓，失败记入错误；两者都刷新视图。
 ///
 /// `retries_left > 0` 时（启动批次）在首次 `Err` 后重发一次，重试期间不弹 Toast；
@@ -1456,11 +1556,12 @@ fn card_state(store: &AppStore, wp: &WallpaperEntry) -> (i32, Vec<String>) {
     }
     // 视频无配置缩略图时，按确定性命名探测磁盘缓存（跨会话复用，避免重复抽帧）。
     if matches!(wp.wallpaper_type, WallpaperType::Video) && wp.thumbnail.is_empty() {
-        if let Some(cache_path) = mirrorstar_core::config::thumbnail_cache_path(&wp.file_path) {
-            let cache_path = cache_path.to_string_lossy().into_owned();
-            if thumbs::path_exists(&cache_path) {
-                return (STATE_OK, vec![cache_path]);
-            }
+        // SD-48：仅命中存在且不早于源文件修改时间的缓存（源文件被覆盖 / 重编码后
+        // 旧缓存视为失效，卡片回到类型图标并重新派发抽帧）。
+        if let Some(cache_path) =
+            mirrorstar_core::config::thumbnail_cache_path_if_fresh(&wp.file_path)
+        {
+            return (STATE_OK, vec![cache_path.to_string_lossy().into_owned()]);
         }
     }
     // 视频的 `is_thumb_failed` 短路保留：视频无源图可回退，抽帧失败即显示类型图标
@@ -1684,6 +1785,77 @@ fn install_preview_audio_handlers(
     }
 }
 
+/// 配置 patch 提交模式（保留不同调用点的历史行为差异）。
+#[derive(Clone, Copy)]
+struct ConfigPatchMode {
+    /// 配置尚未加载时是否提示错误 Toast。
+    notify_missing_config: bool,
+    /// 入队写回前是否立即刷新 UI。
+    refresh_before_enqueue: bool,
+}
+
+impl ConfigPatchMode {
+    /// 设置面板常规路径：缺配置提示 + 入队前刷新。
+    const STANDARD: Self = Self {
+        notify_missing_config: true,
+        refresh_before_enqueue: true,
+    };
+    /// 预览音量路径：历史行为为缺配置静默返回、入队前不额外刷新。
+    const SILENT_NO_REFRESH: Self = Self {
+        notify_missing_config: false,
+        refresh_before_enqueue: false,
+    };
+}
+
+/// 配置 patch 提交参数（Task 2.3）：只传变更字段，由后端对当前配置深合并，
+/// 不再回传本地全量 `AppConfig`（避免覆盖外部热重载 / 并发修改的其他字段）。
+fn config_patch_args(patch: &Value) -> Value {
+    json!({ "patch": patch })
+}
+
+/// 乐观合并配置 patch 并通过 `patch_config` 字段级提交的统一入口。
+///
+/// 保持配置类写回语义：本地深合并（即时 UI 反馈 + 快照三方合并保护）→（可选）
+/// 错误提示 / UI 刷新 → 入队 `patch_config`（成功后 `AfterMutation::Settings`
+/// 全量补拉；失败靠补拉恢复真相）。
+fn submit_config_patch(
+    ui_weak: &slint::Weak<MainWindow>,
+    client: &Arc<UiClient>,
+    store: &Arc<Mutex<AppStore>>,
+    gstate: &Arc<Mutex<GridUiState>>,
+    patch: &Value,
+    error_label: &'static str,
+    mode: ConfigPatchMode,
+) {
+    let payload = lock(store).merge_config_patch(patch);
+    if payload.is_none() {
+        if mode.notify_missing_config {
+            if let Some(ui) = ui_weak.upgrade() {
+                show_toast(&ui, settings::TOAST_ERROR, "设置失败：配置尚未加载");
+            }
+        }
+        return;
+    }
+    if mode.refresh_before_enqueue {
+        if let Some(ui) = ui_weak.upgrade() {
+            after_store_change(&ui, store, gstate);
+        }
+    }
+    enqueue_mutation(
+        ui_weak,
+        client,
+        store,
+        gstate,
+        Mutation {
+            command: "patch_config",
+            args: config_patch_args(patch),
+            after: AfterMutation::Settings,
+            revert: Revert::None,
+            error_label,
+        },
+    );
+}
+
 /// 把预览音量/静音写回配置（`volume_0_100` 为 mpv 标度 0..100）。
 #[cfg(windows)]
 fn persist_preview_audio(
@@ -1695,22 +1867,14 @@ fn persist_preview_audio(
     muted: bool,
 ) {
     let patch = json!({ "audio": { "preview_volume": preview::mpv_volume_to_config(volume_0_100), "preview_muted": muted } });
-    let Some(config) = lock(store).merge_config_patch(&patch) else {
-        return;
-    };
-    enqueue_mutation(
+    submit_config_patch(
         ui_weak,
         client,
         store,
         gstate,
-        Mutation {
-            command: "update_config",
-            args: json!({ "config": config }),
-            // 配置类写回用 Settings 补拉，失败时可经全量重拉恢复（与其它 update_config 调用点一致）。
-            after: AfterMutation::Settings,
-            revert: Revert::None,
-            error_label: "设置预览音量",
-        },
+        &patch,
+        "设置预览音量",
+        ConfigPatchMode::SILENT_NO_REFRESH,
     );
 }
 
@@ -2436,11 +2600,10 @@ fn handle_dropped_paths(
     if paths.is_empty() {
         return;
     }
-    let existing: Vec<String> = lock(store)
-        .wallpapers()
-        .iter()
-        .map(|wp| wp.file_path.clone())
-        .collect();
+    let existing = {
+        let store = lock(store);
+        dnd::existing_drop_paths(store.wallpapers())
+    };
     let merged = dnd::merge_drop_paths(&paths, &existing);
     if !merged.unsupported.is_empty() || !merged.duplicate.is_empty() {
         log(format!(
@@ -2702,6 +2865,14 @@ fn send_mutation(
             Ok(_) => {}
             Err(error) => {
                 apply_revert(&store_cb, revert_cb);
+                if matches!(
+                    after,
+                    AfterMutation::Settings | AfterMutation::PoolsAndUnits
+                ) {
+                    // SD-39 / Task 2.2：写回失败后的快照是回滚真相，必须整表替换全部
+                    // 快照槽（含 Revert::None 的配置类命令：乐观改动不可再由三方合并保留）。
+                    lock(&store_cb).force_config_snapshot_replace();
+                }
                 lock(&store_cb).record_error(format!("{command} 失败：{}", error.message));
                 if let Some(ui) = ui_weak_cb.upgrade() {
                     show_toast(
@@ -2723,6 +2894,12 @@ fn send_mutation(
     // 发送即失败：无响应可等，就地回滚并续投。
     if let Err(error) = outcome {
         apply_revert(store, revert);
+        if matches!(
+            after,
+            AfterMutation::Settings | AfterMutation::PoolsAndUnits
+        ) {
+            lock(store).force_config_snapshot_replace();
+        }
         lock(store).record_error(format!("{command} 请求发送失败：{error}"));
         if let Some(ui) = ui_weak.upgrade() {
             show_toast(
@@ -2953,6 +3130,7 @@ fn install_settings_handlers(
 
     // ── 目标显示器（下拉首项为"全部显示器"，值空串）──
     {
+        let client = Arc::clone(client);
         let store = Arc::clone(store);
         let gstate = Arc::clone(gstate);
         let ui_weak = ui.as_weak();
@@ -2969,6 +3147,9 @@ fn install_settings_handlers(
             }
             if let Some(ui) = ui_weak.upgrade() {
                 after_store_change(&ui, &store, &gstate);
+                // SD-12：播放态按目标显示器查询，切换目标后立即重查，避免按钮 / 文案
+                // 停留在上一屏状态（双屏不同播放态时首击会发错命令）。
+                fetch_playback_state(&client, &store, &gstate, &ui_weak);
             }
         });
     }
@@ -3075,28 +3256,14 @@ fn install_settings_handlers(
                 return;
             }
             let patch = json!({ "pause": { "fullscreen_action": value } });
-            let payload = lock(&store).merge_config_patch(&patch);
-            let Some(config) = payload else {
-                if let Some(ui) = ui_weak.upgrade() {
-                    show_toast(&ui, settings::TOAST_ERROR, "设置失败：配置尚未加载");
-                }
-                return;
-            };
-            if let Some(ui) = ui_weak.upgrade() {
-                after_store_change(&ui, &store, &gstate);
-            }
-            enqueue_mutation(
+            submit_config_patch(
                 &ui_weak,
                 &client,
                 &store,
                 &gstate,
-                Mutation {
-                    command: "update_config",
-                    args: json!({ "config": config }),
-                    after: AfterMutation::Settings,
-                    revert: Revert::None,
-                    error_label: "设置全屏处置",
-                },
+                &patch,
+                "设置全屏处置",
+                ConfigPatchMode::STANDARD,
             );
         });
     }
@@ -3115,28 +3282,14 @@ fn install_settings_handlers(
                 return;
             }
             let patch = json!({ "video": { "quality": value } });
-            let payload = lock(&store).merge_config_patch(&patch);
-            let Some(config) = payload else {
-                if let Some(ui) = ui_weak.upgrade() {
-                    show_toast(&ui, settings::TOAST_ERROR, "设置失败：配置尚未加载");
-                }
-                return;
-            };
-            if let Some(ui) = ui_weak.upgrade() {
-                after_store_change(&ui, &store, &gstate);
-            }
-            enqueue_mutation(
+            submit_config_patch(
                 &ui_weak,
                 &client,
                 &store,
                 &gstate,
-                Mutation {
-                    command: "update_config",
-                    args: json!({ "config": config }),
-                    after: AfterMutation::Settings,
-                    revert: Revert::None,
-                    error_label: "设置视频画质",
-                },
+                &patch,
+                "设置视频画质",
+                ConfigPatchMode::STANDARD,
             );
         });
     }
@@ -3149,28 +3302,14 @@ fn install_settings_handlers(
         let ui_weak = ui.as_weak();
         ui.on_hdr_passthrough_toggled(move |value: bool| {
             let patch = json!({ "video": { "hdr_passthrough": value } });
-            let payload = lock(&store).merge_config_patch(&patch);
-            let Some(config) = payload else {
-                if let Some(ui) = ui_weak.upgrade() {
-                    show_toast(&ui, settings::TOAST_ERROR, "设置失败：配置尚未加载");
-                }
-                return;
-            };
-            if let Some(ui) = ui_weak.upgrade() {
-                after_store_change(&ui, &store, &gstate);
-            }
-            enqueue_mutation(
+            submit_config_patch(
                 &ui_weak,
                 &client,
                 &store,
                 &gstate,
-                Mutation {
-                    command: "update_config",
-                    args: json!({ "config": config }),
-                    after: AfterMutation::Settings,
-                    revert: Revert::None,
-                    error_label: "设置 HDR 直通",
-                },
+                &patch,
+                "设置 HDR 直通",
+                ConfigPatchMode::STANDARD,
             );
         });
     }
@@ -3391,28 +3530,14 @@ fn install_settings_handlers(
         let ui_weak = ui.as_weak();
         ui.on_pause_on_battery_toggled(move |value: bool| {
             let patch = json!({ "pause": { "pause_on_battery": value } });
-            let payload = lock(&store).merge_config_patch(&patch);
-            let Some(config) = payload else {
-                if let Some(ui) = ui_weak.upgrade() {
-                    show_toast(&ui, settings::TOAST_ERROR, "设置失败：配置尚未加载");
-                }
-                return;
-            };
-            if let Some(ui) = ui_weak.upgrade() {
-                after_store_change(&ui, &store, &gstate);
-            }
-            enqueue_mutation(
+            submit_config_patch(
                 &ui_weak,
                 &client,
                 &store,
                 &gstate,
-                Mutation {
-                    command: "update_config",
-                    args: json!({ "config": config }),
-                    after: AfterMutation::Settings,
-                    revert: Revert::None,
-                    error_label: "设置电池暂停",
-                },
+                &patch,
+                "设置电池暂停",
+                ConfigPatchMode::STANDARD,
             );
         });
     }
@@ -3912,9 +4037,8 @@ enum RotationField {
 // ── 快照解析函数（fn 指针，便于作为回调捕获）──────────────────────────────────
 
 fn apply_config_value(store: &mut AppStore, value: Value) -> Result<(), String> {
-    let config: AppConfig = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    store.apply_config(config);
-    Ok(())
+    // SD-39：经三方合并应用快照，避免陈旧 / 中间态 get_config 回包整表覆盖本地乐观改动。
+    store.apply_config_snapshot(value)
 }
 
 fn apply_wallpapers_value(store: &mut AppStore, value: Value) -> Result<(), String> {
@@ -3937,26 +4061,28 @@ fn apply_arrangement_value(store: &mut AppStore, value: Value) -> Result<(), Str
 }
 
 fn apply_rotation_value(store: &mut AppStore, value: Value) -> Result<(), String> {
-    let rotation: RotationConfig = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    store.apply_rotation(rotation);
-    Ok(())
+    // SD-39 同类竞态：经三方合并应用轮换快照，避免陈旧回包覆盖本地乐观修改。
+    store.apply_rotation_snapshot(value)
 }
 
 fn apply_pools_value(store: &mut AppStore, value: Value) -> Result<(), String> {
-    let pools: Vec<Pool> = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    store.apply_pools(pools);
-    Ok(())
+    // Task 2.2：池快照经三方合并应用，保护本地在途乐观修改。
+    store.apply_pools_snapshot(value)
 }
 
 fn apply_units_value(store: &mut AppStore, value: Value) -> Result<(), String> {
-    let units: Vec<UnitStateView> = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    store.apply_unit_states(units);
-    Ok(())
+    // Task 2.2：单元状态快照经三方合并应用，保护本地在途乐观修改。
+    store.apply_unit_states_snapshot(value)
 }
 
 fn apply_auto_start_value(store: &mut AppStore, value: Value) -> Result<(), String> {
+    // Task 2.2：自启状态快照经三方合并应用，保护本地开关乐观修改。
+    store.apply_auto_start_snapshot(value)
+}
+
+fn apply_interaction_mode_value(store: &mut AppStore, value: Value) -> Result<(), String> {
     let enabled: bool = serde_json::from_value(value).map_err(|e| e.to_string())?;
-    store.apply_auto_start(enabled);
+    store.set_interaction_mode(enabled);
     Ok(())
 }
 
@@ -3969,6 +4095,46 @@ fn apply_playback_value(store: &mut AppStore, value: Value) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Task 2.1 契约：共享事件注册表里的每个事件都必须被 UI 侧某处理点
+    /// （事件分支 / 状态仓 / Toast 映射）引用，防止「桥接转发了但 UI 没接」的漂移；
+    /// 桥接转发集合与注册表相等由壳侧单元测试锁定。
+    #[test]
+    fn all_registered_events_are_consumed_by_ui_sources() {
+        let main_src = include_str!("main.rs");
+        let store_src = include_str!("store.rs");
+        let settings_src = include_str!("settings.rs");
+        for event in mirrorstar_core::ui_proto::events::ALL {
+            let const_name = event.replace('-', "_").to_ascii_uppercase();
+            let needle = format!("events::{const_name}");
+            assert!(
+                main_src.contains(&needle)
+                    || store_src.contains(&needle)
+                    || settings_src.contains(&needle),
+                "事件 {event} 已登记到共享注册表但 UI 处理点未引用 {needle}"
+            );
+        }
+    }
+
+    /// Task 2.3：配置字段 patch 提交载荷只含 `patch`，不再携带本地全量 config。
+    #[test]
+    fn config_patch_submission_builds_field_patch_args() {
+        let patch = json!({ "pause": { "pause_on_battery": true } });
+        assert_eq!(
+            config_patch_args(&patch),
+            json!({ "patch": { "pause": { "pause_on_battery": true } } })
+        );
+        // 命令名契约：配置 patch 统一经 `patch_config`（由桥接 1:1 测试锁定注册）。
+        let src = include_str!("main.rs");
+        assert!(
+            src.contains("command: \"patch_config\""),
+            "submit_config_patch 应提交 patch_config 命令"
+        );
+        assert!(
+            !src.contains("command: \"update_config\""),
+            "配置 field patch 不应再走本地全量 update_config 提交"
+        );
+    }
 
     /// 数字输入框失焦后焦点必须交还根 FocusScope（经 `blur-requested` 通知宿主），
     /// 不得 `clear-focus()` 到 None：焦点为 None 会中断 Slint 的按键派发链，
@@ -4140,5 +4306,16 @@ mod tests {
             "全部候选失败应降级类型图标"
         );
         assert_eq!(cards[0].thumb.size().width, 0, "降级时缩略图应为默认空图");
+    }
+
+    #[test]
+    fn apply_interaction_mode_value_updates_store() {
+        // SD-36：UI 进程重启后启动快照回填交互模式运行态。
+        let mut store = AppStore::default();
+        assert!(!store.interaction_mode());
+        apply_interaction_mode_value(&mut store, serde_json::json!(true)).unwrap();
+        assert!(store.interaction_mode());
+        apply_interaction_mode_value(&mut store, serde_json::json!(false)).unwrap();
+        assert!(!store.interaction_mode());
     }
 }

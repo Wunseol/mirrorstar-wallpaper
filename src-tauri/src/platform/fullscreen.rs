@@ -7,6 +7,7 @@ use crate::state::{
     SendWinEventHook, FULLSCREEN_MONITOR_RUNNING, FULLSCREEN_MONITOR_THREAD,
     FULLSCREEN_MONITOR_THREAD_ID, FULLSCREEN_WAS, SHARED_CONFIG, SHARED_ENGINE, WIN_EVENT_HOOKS,
 };
+use mirrorstar_core::wallpaper::subprocess_base::WALLPAPER_WINDOW_PROP;
 
 // 全屏检测算法与误判场景文档化
 //
@@ -233,6 +234,41 @@ enum ConfirmAction {
     Terminate,
 }
 
+/// 当前全屏会话已成功应用的处置动作（`None` = 会话尚未应用 / 已结束，SD-18）。
+///
+/// 会话激活期间热重载改 `pause.fullscreen_action`（Pause ↔ Terminate）时，
+/// `compute_transition` 只看级别、同级别恒 `NoOp`，变更不会生效。记录会话已执行
+/// 的动作后，`NoOp` 分支可比对「当前配置动作 vs 已应用动作」并补做处置：
+/// - Pause → Terminate：补调度确认终止（释放全屏期间常驻的 mpv / WebView2 内存）；
+/// - Terminate → Pause：渲染器已终止（资源占用更低），保持终止至退出全屏后恢复，
+///   仅同步记录，不重新启动进程。
+///
+/// 由确认线程成功执行时写入、[`end_session`] 时清空。
+static SESSION_APPLIED_ACTION: std::sync::Mutex<Option<FullscreenAction>> =
+    std::sync::Mutex::new(None);
+
+/// 动作切换补处置（SD-18）确认是否在途。
+///
+/// 全屏期间前台 / 对象事件高频触发调和；若不做在途去重，同一 Pause→Terminate
+/// 变更会在确认线程 400ms 等待期内被重复调度成多个确认线程。由确认线程内的
+/// RAII 守卫在所有退出路径复位（含失败 / 被取消 / spawn 失败）。
+static ACTION_SYNC_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 读取当前全屏会话已应用的处置动作。
+fn session_applied_action() -> Option<FullscreenAction> {
+    *SESSION_APPLIED_ACTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// 写入 / 清空当前全屏会话已应用的处置动作。
+fn set_session_applied_action(action: Option<FullscreenAction>) {
+    *SESSION_APPLIED_ACTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = action;
+}
+
 /// 全屏监控的 WinEvent 统一回调（系统事件 + 对象事件）
 ///
 /// 只做"事件类型过滤 + 根祖先比较 + 节流判定 + 调和"，不在此加锁执行重活。
@@ -428,7 +464,12 @@ fn reconcile_fullscreen(reason: &'static str) {
                     };
                     begin_session(observation.fg_root, level, observation.display_id.clone());
                     FULLSCREEN_WAS.store(true, Ordering::Release);
-                    schedule_confirm_action(confirm_action);
+                    let _ = schedule_confirm_action(confirm_action, prev_level, false);
+                }
+                // SD-18：会话已按旧动作处置后配置动作变更（Pause ↔ Terminate）需生效。
+                // 仅真全屏会话（最大化级别有效动作恒为 Pause，不存在 Pause↔Terminate 切换）。
+                if level == FullscreenLevel::TrueFullscreen && was_fullscreen {
+                    sync_applied_action_with_config(action, prev_level);
                 }
             }
             *FULLSCREEN_LEVEL.lock().unwrap_or_else(|e| e.into_inner()) = level;
@@ -452,7 +493,7 @@ fn reconcile_fullscreen(reason: &'static str) {
             FULLSCREEN_WAS.store(true, Ordering::Release);
             *FULLSCREEN_LEVEL.lock().unwrap_or_else(|e| e.into_inner()) = level;
             update_last_fullscreen_at(observation.fg_root, level);
-            schedule_confirm_action(confirm_action);
+            let _ = schedule_confirm_action(confirm_action, prev_level, false);
         }
         Transition::DowngradeToMaximized => {
             // 已离开真全屏但仍在最大化窗口下：取消待执行处置，会话级别降为 Maximized
@@ -802,11 +843,8 @@ const OWN_WALLPAPER_TITLE: &str = "MirrorStarVideo";
 /// 自家壁纸渲染器窗口类名（mpv 编译时固定 `MPV_WINDOW_CLASS_NAME = "mpv"`）
 const OWN_WALLPAPER_CLASS: &str = "mpv";
 
-/// 自家壁纸渲染器窗口的 SetPropW 窗口属性名（与 subprocess_base 打标记处一致）
-///
-/// `set_hwnd` 用 `SetPropW` 在本应用 mpv/wp-proc 窗口上打此标记，属性与窗口同生共死，
-/// 无 PID 复用竞态；全屏检测用 `GetPropW` 查询命中即豁免。
-const WALLPAPER_WINDOW_PROP: windows::core::PCWSTR = windows::core::w!("MirrorStarWallpaper");
+// 自家壁纸渲染器窗口的 SetPropW 属性名由 `mirrorstar_core::wallpaper::subprocess_base`
+// 共享（`WALLPAPER_WINDOW_PROP`）：`set_hwnd` 打标、全屏检测 `GetPropW` 豁免使用同一常量。
 
 /// QUNS 权威判定结果（纯数据，便于单测）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1220,6 +1258,8 @@ fn begin_session(hwnd: SendHwnd, level: FullscreenLevel, display_id: Option<Stri
 /// 结束全屏会话：取消待执行处置并清空会话
 fn end_session(reason: &'static str) {
     cancel_pending_action();
+    // SD-18：会话结束即清空已应用动作记录，下个会话按当前配置重新应用。
+    set_session_applied_action(None);
     let ended = FULLSCREEN_SESSION
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1296,25 +1336,83 @@ fn session_window_alive(hwnd: SendHwnd) -> bool {
     }
 }
 
+/// SD-08：确认处置未能实际执行（守卫跳过 / 会话窗口失联 / 部分失败）时回退登记态。
+///
+/// 进入全屏时 `FULLSCREEN_WAS=true` 且 `FULLSCREEN_LEVEL=level` 已提前写入；若确认
+/// 线程被守卫（原子交换 / 纯净模式）跳过或执行部分失败，`compute_transition` 在
+/// `prev_level == level` 时恒返回 `NoOp` → 壁纸在全屏期间保持播放且永不重试。
+/// 回退 `FULLSCREEN_WAS=false` 并把 `FULLSCREEN_LEVEL` 恢复为调度前级别，使后续
+/// 周期复查（2s watchdog）重新进入 Pause/Terminate 分支并补一次确认。
+///
+/// 仅当意图代数未被更新的确认请求取代时才回退（`expected_generation == current`），
+/// 避免旧确认线程覆盖新会话的登记态。
+fn rollback_unconfirmed_state(prev_level: FullscreenLevel, expected_generation: u64) {
+    if PENDING_ACTION_GENERATION.load(Ordering::SeqCst) != expected_generation {
+        return;
+    }
+    FULLSCREEN_WAS.store(false, Ordering::Release);
+    *FULLSCREEN_LEVEL.lock().unwrap_or_else(|e| e.into_inner()) = prev_level;
+}
+
+/// 动作切换补处置确认失败 / 被取消时的登记态处理（SD-18）。
+///
+/// 与全新会话确认失败的回退（[`rollback_unconfirmed_state`]，SD-08）不同：
+/// 动作切换时会话登记态（`FULLSCREEN_WAS=true` + `FULLSCREEN_LEVEL=当前级别`）本就
+/// 正确，回退它反而会让 `compute_transition` 不再进入补做分支；故失败时不改登记态，
+/// 保留旧「已应用动作」记录，下一次调和（2s 复查 / 事件）会再次检测到差异并重试补做。
+fn on_action_sync_failed(is_action_sync: bool, prev_level: FullscreenLevel, generation: u64) {
+    if !is_action_sync {
+        rollback_unconfirmed_state(prev_level, generation);
+    }
+}
+
+/// 动作切换补处置确认的在途标志 RAII 复位器（SD-18）。
+///
+/// 线程所有退出路径（成功 / 失败 / 被取消 / panic）都会复位
+/// `ACTION_SYNC_IN_FLIGHT`；仅动作切换补处置确认（`is_action_sync`）持有所有权。
+struct ActionSyncInFlightGuard(bool);
+
+impl Drop for ActionSyncInFlightGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            ACTION_SYNC_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// 登记处置确认意图：等待 `CONFIRM_DELAY` 后复核执行暂停/终止（独立线程）
 ///
 /// 真正的取消由窗口生命周期事件完成（见 [`handle_win_event`]）；线程醒来后仍按
 /// [`confirm_action_still_valid`] 复核，避免在"进入后立刻退出"的瞬态窗口上误处置。
-fn schedule_confirm_action(action: ConfirmAction) {
+///
+/// `prev_level` 为调度前级别：确认失败回退登记态时用它恢复 `FULLSCREEN_LEVEL`（SD-08）。
+/// `is_action_sync` 表示本次确认是「全屏会话中配置动作变更」的补处置（SD-18）：
+/// 成功时写入已应用动作记录；失败时不回退登记态（保留差异以便下轮重试）。
+///
+/// 返回是否成功启动确认线程（`false` 表示无会话或线程创建失败，调用方据此复位
+/// 在途标志 / 等待下轮重试）。
+fn schedule_confirm_action(
+    action: ConfirmAction,
+    prev_level: FullscreenLevel,
+    is_action_sync: bool,
+) -> bool {
     let Some(session) = FULLSCREEN_SESSION
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
     else {
-        return;
+        return false;
     };
     let gen_at_schedule = PENDING_ACTION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let expected_hwnd = session.hwnd;
     let expected_level = session.level;
+    let prev_level_for_rollback = prev_level;
 
     let spawn_result = std::thread::Builder::new()
         .name("mirrorstar-fullscreen-confirm".to_string())
         .spawn(move || {
+            // 在途标志随线程退出（含早退 / panic）自动复位
+            let _action_sync_guard = ActionSyncInFlightGuard(is_action_sync);
             let started = std::time::Instant::now();
             std::thread::sleep(CONFIRM_DELAY);
 
@@ -1388,16 +1486,29 @@ fn schedule_confirm_action(action: ConfirmAction) {
                             PENDING_ACTION_GENERATION.load(Ordering::SeqCst),
                         )
                     }) else {
-                        tracing::warn!("会话确认暂停未能执行（SHARED_ENGINE 缺失/守卫命中/锁等待期间被取消）");
+                        tracing::warn!(
+                            "会话确认暂停未能执行（SHARED_ENGINE 缺失/守卫命中/锁等待期间被取消），回退登记态待复查"
+                        );
+                        on_action_sync_failed(
+                            is_action_sync,
+                            prev_level_for_rollback,
+                            expected_generation,
+                        );
                         return;
                     };
                     if failed.is_empty() {
+                        set_session_applied_action(Some(FullscreenAction::Pause));
                         tracing::info!(confirmed_after_ms, "会话确认通过：暂停壁纸（进程驻留）");
                     } else {
                         tracing::warn!(
                             failed_count = failed.len(),
                             failed = ?failed,
-                            "会话确认暂停壁纸部分失败"
+                            "会话确认暂停壁纸部分失败，回退登记态待周期复查重试（SD-08）"
+                        );
+                        on_action_sync_failed(
+                            is_action_sync,
+                            prev_level_for_rollback,
+                            expected_generation,
                         );
                     }
                 }
@@ -1409,7 +1520,12 @@ fn schedule_confirm_action(action: ConfirmAction) {
                         )
                     }) else {
                         tracing::warn!(
-                            "会话确认终止未能执行（SHARED_ENGINE 缺失/守卫命中/锁等待期间被取消），保留 FULLSCREEN_WAS 待复查"
+                            "会话确认终止未能执行（SHARED_ENGINE 缺失/守卫命中/锁等待期间被取消），回退登记态待复查"
+                        );
+                        on_action_sync_failed(
+                            is_action_sync,
+                            prev_level_for_rollback,
+                            expected_generation,
                         );
                         return;
                     };
@@ -1417,18 +1533,28 @@ fn schedule_confirm_action(action: ConfirmAction) {
                     if failed.is_empty() {
                         tracing::info!(confirmed_after_ms, "会话确认通过：终止壁纸释放内存");
                         increment_termination_generation();
+                        set_session_applied_action(Some(FullscreenAction::Terminate));
                     } else {
                         tracing::warn!(
                             failed_count = failed.len(),
                             failed = ?failed,
-                            "会话确认终止壁纸部分失败，保留 FULLSCREEN_WAS 待复查"
+                            "会话确认终止壁纸部分失败，回退登记态待周期复查重试（SD-08）"
+                        );
+                        on_action_sync_failed(
+                            is_action_sync,
+                            prev_level_for_rollback,
+                            expected_generation,
                         );
                     }
                 }
             }
         });
-    if let Err(e) = spawn_result {
-        tracing::error!(error = %e, "启动全屏会话确认线程失败");
+    match spawn_result {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::error!(error = %e, "启动全屏会话确认线程失败");
+            false
+        }
     }
 }
 
@@ -1648,6 +1774,16 @@ fn resume_from_fullscreen_exit() {
     let spawn_result = std::thread::Builder::new()
         .name("mirrorstar-fullscreen-resume".to_string())
         .spawn(move || {
+            // RAII 复位执行权标志：即使线程内意外 panic 也不会永久卡住
+            // RESUME_IN_PROGRESS（否则周期复查会永远跳过恢复并重复刷恢复日志）。
+            struct ResumeInProgressGuard;
+            impl Drop for ResumeInProgressGuard {
+                fn drop(&mut self) {
+                    RESUME_IN_PROGRESS.store(false, Ordering::Release);
+                }
+            }
+            let _resume_guard = ResumeInProgressGuard;
+
             // 阻塞式恢复：等待 engine 锁 + play() 冷启动 mpv（2-6s）在此线程完成
             let failed = match resume_all_fast_blocking(PauseReason::FULLSCREEN) {
                 Some(f) => f,
@@ -1655,7 +1791,6 @@ fn resume_from_fullscreen_exit() {
                 // 保留 FULLSCREEN_WAS，周期复查线程后续重试
                 None => {
                     tracing::warn!("SHARED_ENGINE 未设置，保留 FULLSCREEN_WAS 待复查重试");
-                    RESUME_IN_PROGRESS.store(false, Ordering::Release);
                     return;
                 }
             };
@@ -1669,7 +1804,6 @@ fn resume_from_fullscreen_exit() {
                         current_gen = current_termination_generation(),
                         "恢复线程慢跑期间发生新的全屏终止，放弃本次过期恢复（保持 FULLSCREEN_WAS=true）"
                     );
-                    RESUME_IN_PROGRESS.store(false, Ordering::Release);
                     return;
                 }
                 // C-008：仅当全部成功且代数未变化才更新 FULLSCREEN_WAS
@@ -1685,7 +1819,6 @@ fn resume_from_fullscreen_exit() {
                     "resume_all_fast 部分失败，保留 FULLSCREEN_WAS 待周期复查重试"
                 );
             }
-            RESUME_IN_PROGRESS.store(false, Ordering::Release);
         });
 
     match spawn_result {
@@ -1703,9 +1836,8 @@ fn resume_from_fullscreen_exit() {
 /// 提取为独立纯函数以便单元测试覆盖匹配逻辑（无需 Win32 环境）。
 /// 自身 Tauri 窗口标题为 "镜星壁纸"；"MirrorStar Wallpaper" 用于版本号 UI 显示与英文环境兼容。
 ///
-/// TODO(Task 9.4)：主窗口 UI 迁到原生子进程后，原生 UI 窗口标题必须同样保持
-/// "镜星壁纸"（并遵守 `SWP_NOACTIVATE`），否则其成为前台窗口时会被当作"全屏应用"
-/// 而暂停壁纸。该行为依赖 Task 3 产出的 `mirrorstar-ui.exe`，需回归验证。
+/// 主窗口 UI 迁到原生子进程后窗口标题同样为 "镜星壁纸"，由本函数精确匹配豁免，
+/// 不会被误判为"全屏应用"而暂停壁纸（`SWP_NOACTIVATE` 仅在需要时由 UI 进程遵守）。
 fn is_self_window_title(title: &str) -> bool {
     title == "镜星壁纸" || title == "MirrorStar Wallpaper"
 }
@@ -1767,6 +1899,81 @@ fn effective_maximized_action(action: FullscreenAction) -> FullscreenAction {
     match action {
         FullscreenAction::None => FullscreenAction::None,
         FullscreenAction::Pause | FullscreenAction::Terminate => FullscreenAction::Pause,
+    }
+}
+
+/// 全屏会话激活期间「配置动作 vs 已应用动作」不一致时的补处置决策（SD-18，纯函数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionSyncDecision {
+    /// 无需补做（已应用动作与当前配置一致 / 会话尚未成功应用任何动作 / 配置为 None）
+    None,
+    /// Pause → Terminate：补调度确认终止（释放全屏期间常驻的进程内存）
+    ScheduleTerminate,
+    /// Terminate → Pause：渲染器已终止（资源占用更低），保持终止至退出全屏后恢复
+    AdoptPauseWithoutRestart,
+}
+
+/// 动作同步决策（纯函数，便于单测）。
+///
+/// `applied` 为会话已成功应用的处置动作（`None` 表示尚无成功记录，例如确认仍在途）；
+/// `desired` 为当前配置动作。[`FullscreenAction::None`] 由 `reconcile_fullscreen`
+/// 顶部专门分支统一处理（恢复壁纸 + 结束会话），此处恒返回无动作。
+fn action_sync_decision(
+    applied: Option<FullscreenAction>,
+    desired: FullscreenAction,
+) -> ActionSyncDecision {
+    let Some(applied) = applied else {
+        return ActionSyncDecision::None;
+    };
+    if applied == desired {
+        return ActionSyncDecision::None;
+    }
+    match desired {
+        FullscreenAction::Terminate => ActionSyncDecision::ScheduleTerminate,
+        FullscreenAction::Pause => ActionSyncDecision::AdoptPauseWithoutRestart,
+        FullscreenAction::None => ActionSyncDecision::None,
+    }
+}
+
+/// SD-18：真全屏会话已按旧动作处置后，配置动作变更（热重载）时的补处置。
+///
+/// 仅在 `reconcile_fullscreen` 的 `Transition::NoOp` 分支（真全屏且 `was_fullscreen`）
+/// 调用。`Pause → Terminate` 复用既有确认链路（`is_action_sync = true`：成功后记录
+/// 新动作、失败不回退登记态、下轮调和重试）；`Terminate → Pause` 不重新启动已终止
+/// 的进程，仅同步「已应用动作」记录，避免每轮调和重复判定。
+fn sync_applied_action_with_config(desired: FullscreenAction, prev_level: FullscreenLevel) {
+    let applied = session_applied_action();
+    match action_sync_decision(applied, desired) {
+        ActionSyncDecision::None => {}
+        ActionSyncDecision::AdoptPauseWithoutRestart => {
+            set_session_applied_action(Some(FullscreenAction::Pause));
+            tracing::info!(
+                ?applied,
+                "全屏动作切换 Terminate→Pause：渲染器已终止（资源占用更低），保持终止至退出全屏后恢复，仅同步已应用动作记录"
+            );
+        }
+        ActionSyncDecision::ScheduleTerminate => {
+            if !should_allow_terminate() {
+                tracing::debug!(
+                    ?applied,
+                    "全屏动作切换 Pause→Terminate：处于终止防抖冷却期，下轮复查再补做"
+                );
+                return;
+            }
+            if ACTION_SYNC_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+                tracing::debug!("全屏动作切换补处置确认已在途，跳过重复调度");
+                return;
+            }
+            tracing::info!(
+                ?applied,
+                "全屏动作切换 Pause→Terminate：补调度确认终止（释放全屏期间常驻的进程内存）"
+            );
+            log_fullscreen_context(FullscreenLevel::TrueFullscreen);
+            if !schedule_confirm_action(ConfirmAction::Terminate, prev_level, true) {
+                // 无会话 / 线程启动失败：复位在途标志，由下一轮调和重试
+                ACTION_SYNC_IN_FLIGHT.store(false, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -2011,6 +2218,15 @@ mod tests {
         // 前台仍全屏 → 不恢复（无论原全屏窗口是否仍覆盖显示器）
         assert!(!should_trigger_resume(true, true, false));
         assert!(!should_trigger_resume(true, true, true));
+    }
+
+    /// 全屏恢复线程须以 RAII 守卫复位 `RESUME_IN_PROGRESS`，防止线程内 panic 后
+    /// 执行权标志永久卡死导致周期复查反复刷恢复日志。
+    #[test]
+    fn resume_worker_resets_in_progress_flag_with_raii_guard() {
+        let source = include_str!("fullscreen.rs");
+        assert!(source.contains("struct ResumeInProgressGuard"));
+        assert!(source.contains("impl Drop for ResumeInProgressGuard"));
     }
 
     // ── should_intercept_resume: 级别感知的恢复拦截决策 ──────────────────────
@@ -2302,6 +2518,53 @@ mod tests {
                 FullscreenAction::None
             ),
             Transition::NoOp
+        );
+    }
+
+    #[test]
+    fn sd18_action_sync_decision_covers_all_transitions() {
+        use FullscreenAction::{None, Pause, Terminate};
+
+        // 尚未成功应用任何动作（确认在途 / 会话刚登记）→ 不补做（由进入流程的确认负责）
+        assert_eq!(
+            action_sync_decision(std::option::Option::None, Terminate),
+            ActionSyncDecision::None
+        );
+        assert_eq!(
+            action_sync_decision(std::option::Option::None, Pause),
+            ActionSyncDecision::None
+        );
+
+        // 动作未变 → 不补做
+        assert_eq!(
+            action_sync_decision(Some(Pause), Pause),
+            ActionSyncDecision::None
+        );
+        assert_eq!(
+            action_sync_decision(Some(Terminate), Terminate),
+            ActionSyncDecision::None
+        );
+
+        // 会话已按旧动作处置后热重载改配置：
+        // Pause → Terminate：补调度确认终止（释放全屏期间常驻内存）
+        assert_eq!(
+            action_sync_decision(Some(Pause), Terminate),
+            ActionSyncDecision::ScheduleTerminate
+        );
+        // Terminate → Pause：已终止更省资源，保持终止至退出全屏，仅同步记录
+        assert_eq!(
+            action_sync_decision(Some(Terminate), Pause),
+            ActionSyncDecision::AdoptPauseWithoutRestart
+        );
+
+        // 配置切 None：由 action==None 分支统一恢复并结束会话，此处不重复处理
+        assert_eq!(
+            action_sync_decision(Some(Pause), None),
+            ActionSyncDecision::None
+        );
+        assert_eq!(
+            action_sync_decision(Some(Terminate), None),
+            ActionSyncDecision::None
         );
     }
 

@@ -13,6 +13,29 @@ use crate::config::manager::{
 use crate::config::settings::AppConfig;
 use crate::MirrorStarError;
 
+/// 计算热重载还需等待的时长（SD-37，纯函数便于单测）。
+///
+/// 返回 `None` 表示现在即可执行热重载；`Some(wait)` 表示事件落在防抖窗口
+///（距上次热重载不足 `debounce`）或内部保存回波窗口（距内部保存不足
+/// `internal_window`）内，需在 `wait` 后补做一次（原实现直接丢弃该事件）。
+fn hot_reload_wait(
+    since_last_reload: Duration,
+    since_internal_save: Option<Duration>,
+    debounce: Duration,
+    internal_window: Duration,
+) -> Option<Duration> {
+    let debounce_left = debounce.saturating_sub(since_last_reload);
+    let internal_left = since_internal_save
+        .map(|elapsed| internal_window.saturating_sub(elapsed))
+        .unwrap_or(Duration::ZERO);
+    let wait = debounce_left.max(internal_left);
+    if wait.is_zero() {
+        None
+    } else {
+        Some(wait)
+    }
+}
+
 impl ConfigManager {
     /// Start watching config file for changes (hot-reload)
     pub fn start_watching(&self) -> Result<(), MirrorStarError> {
@@ -56,6 +79,10 @@ impl ConfigManager {
         std::thread::spawn(move || {
             let mut last_reload = Instant::now();
             let debounce = Duration::from_millis(500);
+            let internal_window = Duration::from_secs(2);
+            // SD-37：防抖 / 内部保存窗口内到达的事件不再丢弃，而是置 pending 并在窗口
+            // 结束后补做一次热重载（原实现直接消费丢弃，窗口内编辑永不生效）。
+            let mut pending_reload = false;
 
             loop {
                 // 检测 watcher 是否被停止：stop_watching 会 take watcher 字段
@@ -67,24 +94,50 @@ impl ConfigManager {
                 {
                     break;
                 }
-                match rx.recv_timeout(Duration::from_secs(1)) {
+                let internal_save_elapsed = || -> Option<Duration> {
+                    let guard = last_internal_save.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.map(|t| t.elapsed())
+                };
+                // pending 到窗口结束即补跑热重载；未到期时按剩余等待时间收事件。
+                let pending_wait = if pending_reload {
+                    hot_reload_wait(
+                        last_reload.elapsed(),
+                        internal_save_elapsed(),
+                        debounce,
+                        internal_window,
+                    )
+                } else {
+                    None
+                };
+                if pending_reload && pending_wait.is_none() {
+                    pending_reload = false;
+                    last_reload = Instant::now();
+                    Self::reload_config_and_library(
+                        &config_path,
+                        &library_path,
+                        &config,
+                        &wallpaper_library,
+                        &on_config_changed,
+                        &on_config_error,
+                        &pending_config_errors,
+                    );
+                    continue;
+                }
+                let timeout = pending_wait
+                    .map(|w| w.min(Duration::from_secs(1)))
+                    .unwrap_or_else(|| Duration::from_secs(1));
+                match rx.recv_timeout(timeout) {
                     Ok(_event) => {
-                        if last_reload.elapsed() >= debounce {
-                            // 检查是否为内部保存触发的事件（2s 窗口内跳过 reload，C-093）
-                            let skip_reload = {
-                                let guard =
-                                    last_internal_save.lock().unwrap_or_else(|e| e.into_inner());
-                                match *guard {
-                                    Some(t) => t.elapsed() < Duration::from_secs(2),
-                                    None => false,
-                                }
-                            };
-                            if skip_reload {
-                                tracing::debug!("跳过内部保存触发的热重载");
-                                continue;
-                            }
+                        if hot_reload_wait(
+                            last_reload.elapsed(),
+                            internal_save_elapsed(),
+                            debounce,
+                            internal_window,
+                        )
+                        .is_none()
+                        {
                             last_reload = Instant::now();
-
+                            pending_reload = false;
                             // C11 修复：reload config 与 library（加载失败原子回滚，成功替换存在窗口期）
                             // 先读取两者到临时变量，均成功后再依次替换内存状态；
                             // 任一加载失败（IO 错误或超过大小上限）时不更新任何状态，
@@ -99,6 +152,11 @@ impl ConfigManager {
                                 &on_config_changed,
                                 &on_config_error,
                                 &pending_config_errors,
+                            );
+                        } else {
+                            pending_reload = true;
+                            tracing::debug!(
+                                "热重载事件落在防抖 / 内部保存窗口内，置 pending 待窗口结束后补做（SD-37）"
                             );
                         }
                     }
@@ -150,6 +208,16 @@ impl ConfigManager {
 
         match (config_result, library_result) {
             (Ok((new_config, config_err)), Ok((new_library, library_err))) => {
+                // SD-37：内容与内存完全一致时跳过替换与回调——内部保存回波触发的
+                // pending 补跑（或重复事件）不再制造多余的全量 seed / UI 刷新 / 采样器失效。
+                {
+                    let cfg = config.read().unwrap_or_else(|e| e.into_inner());
+                    let lib = wallpaper_library.read().unwrap_or_else(|e| e.into_inner());
+                    if *cfg == new_config && *lib == new_library {
+                        tracing::debug!("热重载内容与内存一致，跳过替换与回调");
+                        return;
+                    }
+                }
                 // 两者均加载成功，依次替换内存状态
                 {
                     let mut cfg = config.write().unwrap_or_else(|e| e.into_inner());
@@ -459,6 +527,7 @@ mod tests {
             file_size: 0,
             metadata: None,
             groups: Vec::new(),
+            source_path: None,
             normalized_path: String::new(),
         };
         let library = Arc::new(RwLock::new(WallpaperLibrary {
@@ -598,5 +667,130 @@ mod tests {
             "reload_config_and_library 的注释应明确记载成功替换路径上的短暂窗口期，\
              避免误述为完全原子（C-004）"
         );
+    }
+
+    // ── SD-37：防抖 / 内部保存窗口内事件延迟补做（非丢弃）────────────────────
+
+    #[test]
+    fn sd37_hot_reload_wait_delays_within_windows_and_allows_outside() {
+        let debounce = Duration::from_millis(500);
+        let internal = Duration::from_secs(2);
+        // 窗口外：立即允许热重载
+        assert_eq!(
+            hot_reload_wait(Duration::from_secs(1), None, debounce, internal),
+            None
+        );
+        assert_eq!(
+            hot_reload_wait(
+                Duration::from_secs(1),
+                Some(Duration::from_secs(3)),
+                debounce,
+                internal
+            ),
+            None
+        );
+        // 防抖窗口内（距上次 reload 200ms）→ 还需等 300ms，而非丢弃
+        assert_eq!(
+            hot_reload_wait(Duration::from_millis(200), None, debounce, internal),
+            Some(Duration::from_millis(300))
+        );
+        // 内部保存回波窗口内（距保存 1.5s）→ 还需等 0.5s
+        assert_eq!(
+            hot_reload_wait(
+                Duration::from_secs(5),
+                Some(Duration::from_millis(1500)),
+                debounce,
+                internal
+            ),
+            Some(Duration::from_millis(500))
+        );
+        // 两窗口重叠：取较长剩余
+        assert_eq!(
+            hot_reload_wait(
+                Duration::from_millis(300),
+                Some(Duration::from_millis(200)),
+                debounce,
+                internal
+            ),
+            Some(Duration::from_millis(1800))
+        );
+    }
+
+    #[test]
+    fn sd37_reload_skips_unchanged_content_without_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mirrorstar_sd37_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.toml");
+        let library_path = dir.join("wallpapers.toml");
+        ConfigManager::save_config_to_file(&AppConfig::default(), &config_path).unwrap();
+        ConfigManager::save_library_to_file(&WallpaperLibrary::default(), &library_path).unwrap();
+        // 以"加载后的配置"作为内存初值（与磁盘完全一致；load 会执行默认迁移等，不能直接用
+        // AppConfig::default() 当基线，否则不等价）。
+        let baseline_config = ConfigManager::load_config(&config_path).unwrap().0;
+        let baseline_library = ConfigManager::load_library(&library_path).unwrap().0;
+
+        let config = Arc::new(RwLock::new(baseline_config.clone()));
+        let library = Arc::new(RwLock::new(baseline_library));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = calls.clone();
+        let cb: ConfigChangedCallback = Arc::new(move || {
+            calls_cb.fetch_add(1, AtomicOrdering::SeqCst);
+        });
+        let on_config_changed: Arc<RwLock<Option<ConfigChangedCallback>>> =
+            Arc::new(RwLock::new(Some(cb)));
+        let on_config_error: Arc<RwLock<Option<ConfigErrorCallback>>> = Arc::new(RwLock::new(None));
+        let pending_config_errors: Arc<Mutex<Vec<ConfigLoadError>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        // 内容与内存一致（内部保存回波补跑）→ 不触发回调（避免多余 seed / UI 刷新 / 采样器失效）
+        ConfigManager::reload_config_and_library(
+            &config_path,
+            &library_path,
+            &config,
+            &library,
+            &on_config_changed,
+            &on_config_error,
+            &pending_config_errors,
+        );
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            0,
+            "内容未变化时不应触发 config-changed 回调（SD-37）"
+        );
+
+        // 磁盘配置变化 → 正常替换并触发一次回调
+        let mut changed = baseline_config;
+        changed.gif.balanced_keep_frames = 123;
+        ConfigManager::save_config_to_file(&changed, &config_path).unwrap();
+        ConfigManager::reload_config_and_library(
+            &config_path,
+            &library_path,
+            &config,
+            &library,
+            &on_config_changed,
+            &on_config_error,
+            &pending_config_errors,
+        );
+        assert_eq!(
+            calls.load(AtomicOrdering::SeqCst),
+            1,
+            "内容变化应触发一次回调"
+        );
+        assert_eq!(
+            config.read().unwrap().gif.balanced_keep_frames,
+            123,
+            "热重载应替换为新配置"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

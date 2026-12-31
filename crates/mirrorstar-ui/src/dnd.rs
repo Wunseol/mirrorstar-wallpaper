@@ -117,6 +117,18 @@ pub struct DropMerge {
     pub duplicate: Vec<String>,
 }
 
+/// 收集库中用于拖放去重的已有路径（SD-53）。
+///
+/// 同时包含托管副本 `file_path` 与导入时记录的原始 `source_path`：
+/// 外部文件复制进托管目录后库内 `file_path` 已改写为 `data_dir/wallpapers/{id}/...`，
+/// 仅比对 `file_path` 无法识别"同一外部文件再次拖入"。
+pub fn existing_drop_paths(wallpapers: &[WallpaperEntry]) -> Vec<String> {
+    wallpapers
+        .iter()
+        .flat_map(|wp| std::iter::once(wp.file_path.clone()).chain(wp.source_path.clone()))
+        .collect()
+}
+
 /// 合并一次拖入的路径：过滤不支持的类型、去重（与库内已有路径及批内之前项比较）。
 pub fn merge_drop_paths(dropped: &[String], existing_paths: &[String]) -> DropMerge {
     let mut seen: HashSet<String> = existing_paths
@@ -287,6 +299,24 @@ mod tests {
         assert_eq!(merged.accepted.len(), 5);
         assert!(merged.unsupported.is_empty());
         assert!(merged.duplicate.is_empty());
+    }
+
+    #[test]
+    fn existing_drop_paths_includes_source_path_and_blocks_repeat_drop() {
+        // SD-53：外部文件重复拖入——库内 file_path 已改写为托管副本路径，
+        // 去重键必须同时包含导入时记录的 source_path。
+        let managed: WallpaperEntry = serde_json::from_value(json!({
+            "id": "w1",
+            "file_path": "C:/data/wallpapers/w1/a.mp4",
+            "wallpaper_type": "Video",
+            "added_at": "1700000000",
+            "source_path": "D:/media/a.mp4",
+        }))
+        .expect("构造带源路径条目");
+        let existing = existing_drop_paths(&[managed]);
+        let merged = merge_drop_paths(&ids(&["d:/MEDIA/a.MP4", "D:/media/b.mp4"]), &existing);
+        assert_eq!(merged.accepted, ids(&["D:/media/b.mp4"]));
+        assert_eq!(merged.duplicate, ids(&["d:/MEDIA/a.MP4"]));
     }
 
     #[test]

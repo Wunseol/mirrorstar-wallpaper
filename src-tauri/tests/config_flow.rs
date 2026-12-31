@@ -108,6 +108,7 @@ fn test_add_wallpaper_persists_fields() {
         file_size: 4096,
         metadata: None,
         groups: Vec::new(),
+        source_path: None,
         normalized_path: String::new(),
     };
 

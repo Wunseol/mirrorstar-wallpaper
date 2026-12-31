@@ -33,6 +33,18 @@ pub fn get_memory_report(
     Ok(mirrorstar_core::perf::sample_memory_report())
 }
 
+/// SD-13：启动期一次性通知快照（无音频设备降级 / 配置加载失败）。
+///
+/// UI 子进程按需拉起，启动期 emit 的 `audio-disabled` / `config-load-error` 在 UI
+/// 未运行时即永久丢失；UI 启动快照经本命令补拉，保证首次打开就能显示提示并禁用
+/// 音量控件。
+#[tauri::command]
+pub fn get_startup_notices(
+    state: State<'_, AppState>,
+) -> Result<crate::state::StartupNotices, mirrorstar_core::MirrorStarError> {
+    Ok(state.startup_notices())
+}
+
 /// v17 启动期内存埋点：前端上报一个生命周期事件标签。
 ///
 /// 供前端在「前端初始化完成」「壁纸列表渲染完成」等节点调用，使前端事件与后端
@@ -90,6 +102,18 @@ pub async fn check_desktop_status(
     // 不再用 !is_workerw_valid() workaround 推断——后者在 WorkerW 进入时有效但内部
     // 因其他原因重初始化时会返回错误的 false。
     desktop.check_and_reinitialize()
+}
+
+/// SD-36：查询当前运行态交互模式。
+///
+/// 交互模式是引擎运行态（非持久化配置），UI 子进程空闲回收 / 关闭重开后开关默认
+/// 为关；UI 启动快照经本命令补拉权威值，避免开关显示与实际窗口穿透状态相反。
+#[tauri::command]
+pub async fn get_interaction_mode(
+    state: State<'_, AppState>,
+) -> Result<bool, mirrorstar_core::MirrorStarError> {
+    let engine = state.wallpaper_engine.lock().await;
+    Ok(engine.interaction_mode())
 }
 
 #[tauri::command]

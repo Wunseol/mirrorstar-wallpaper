@@ -426,7 +426,7 @@ mod tests {
         let received = Arc::new(Mutex::new(None));
         let got = received.clone();
         let id = client
-            .request("set_volume", Value::Null, move |result| {
+            .request("apply_playback_setting", Value::Null, move |result| {
                 *got.lock().unwrap() = Some(result);
             })
             .unwrap();

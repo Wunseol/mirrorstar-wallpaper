@@ -87,6 +87,12 @@ WorkerW 路径并非只有一种嵌入方式，`desktop/worker_w.rs` 按桌面�
 - raised desktop 下 `clear_native_wallpaper()` 与 `refresh_desktop()` 都会跳过 `SPI_SETDESKWALLPAPER`，避免销毁承载动态壁纸的 WorkerW / layered 子窗口。
 - 运行期通过 `heal_desktop_layer` 复检 z 序（`ZOrderRepair`：`NotApplicable` / `Ok` / `Fixed` / `NeedsReembed` / `Failed`），必要时调用方重嵌。
 
+### 1.4 缩放记忆与关闭语义（SD-03 / SD-04）
+
+- **缩放记忆跨关闭保留**：`wallpaper_scaling_modes` 是按显示器的用户偏好（`set_scaling_mode` 即使无活跃壁纸也会写入），`close_wallpaper` 只清理 4 个运行态映射（`pause_senders` / `wallpaper_mode` / `wallpaper_sources` / `wallpapers`），不再清除缩放记忆；`cleanup_internal` / `shutdown` 仍全量清空。
+- **各路径写回对齐**：原子交换（`commit_atomic_swap`）、legacy 三阶段 / Web / 纯模式回退（`complete_set_wallpaper` 后 `note_applied_scaling`）与 Native（`set_native_wallpaper_internal`）均在成功后按实际生效缩放写回记忆；仅当与当前生效值不同才写 per-display 条目（避免物化 `"all"` / 默认回退）。
+- **按路径关闭全部匹配显示器**：`close_wallpaper_by_path` 收集 `wallpaper_sources` 中全部路径匹配的 `display_id` 逐个关闭（单个失败记录并继续，最终返回首错），多屏同图（AllSame / Span / PerMonitor 多屏同壁纸）删除时不会残留其它屏继续播放已删文件。
+
 ---
 
 ## 2. 静态图片壁纸
@@ -304,7 +310,7 @@ image crate 解码 → 帧缓冲 → GDI 双缓冲渲染到 HWND → 精确帧�
 | `Performance` | 暂停时保留所有帧 | 最高 | 最快 |
 | `Adaptive` | 根据系统可用内存 / GIF 大小自动选择 | 自适应 | 自适应 |
 
-- **帧像素内存预算**：配置 `gif.max_memory_mb` 默认 **40MB**（合法范围 `[10, 500]`），解码后帧总内存不超过该值；配置未注入引擎时库层回退默认 **15MB**（`gif_decode::DEFAULT_MAX_GIF_MEMORY_MB`）
+- **帧像素内存预算**：配置 `gif.max_memory_mb` 默认 **40MB**（合法范围 `[10, 500]`），解码后帧总内存不超过该值；配置未注入引擎时库层回退默认 **15MB**（`gif_decode::DEFAULT_MAX_GIF_MEMORY_MB`）；`update_config` 对 `max_memory_mb` 以同一区间硬校验（越界返回 `InvalidConfig`），且引擎策略按落盘后 `ConfigManager` 已校验配置下发（SD-44，避免越界值绕过内存预算护栏）
 - **平衡保留帧数**：配置 `gif.balanced_keep_frames` 默认 **10**（合法范围 `[1, 1000]`）
 - **暂停按策略执行**：`Aggressive` 释放到仅当前帧；`Balanced`（默认）保留当前帧附近 10 帧；`Performance` 全部保留；`Adaptive` 按可用内存自动选择（充足则全保留，紧张则按预算保留部分帧）
 - 上述配置项由 `ConfigManager` 在启动时注入引擎（`set_gif_memory_strategy` / `gif_max_memory_mb`），并支持热重载
@@ -331,6 +337,7 @@ WebRenderer（web.rs）→ 以 `--wp-proc` 模式启动壳进程自身 → 子�
 - **来源限制**：添加入口**仅接受本地 `.html` / `.htm` 文件**；远程 http/https 默认拒绝（`ALLOWED_REMOTE_DOMAINS` 为空，仅 `localhost` / `127.0.0.1` 放行）；源字符串以 `javascript:` / `data:` / `vbscript:` / `file:` 开头一律拒绝，本地路径由程序转换为 `file://` 后交给 WebView2
 - **WebView2 依赖**：依赖系统预装的 WebView2 Runtime；程序**不提供内置引导安装 / Bootstrapper**，缺失时网页壁纸与网页预览不可用，其余壁纸类型不受影响
 - **按需创建 / 关闭即销毁**：仅启用网页壁纸时才启动 wp-proc 子进程，避免闲置时占用 WebView2 运行时资源
+- **播放失败清理（SD-32）**：`WebRenderer::play` 在 IPC 连接、`Play` 命令下发或查找 wp-proc 窗口任一步失败时统一调用 `terminate()`（置 `Terminated` → 请求退出 / 停止子进程 → 回收 WebView2 `UserDataFolder` → 断开 IPC），随后返回原始错误，避免失败后残留 wp-proc 子进程与磁盘缓存（与 `VideoRenderer::play` 失败清理同构）
 - **缩放模式**：网页壁纸当前**不应用** `ScalingMode`（引擎仅记录该值）；WebView2 视口铺满屏幕区域，页面缩放/布局由网页自身负责
 - 命名管道：`\\.\pipe\mirrorstar-wp-{uuid}`；进程与 IPC 细节详见[进程架构与 IPC](./03-进程架构与IPC-Process-Architecture-and-IPC.md)
 

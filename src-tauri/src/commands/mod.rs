@@ -8,16 +8,19 @@
 //!
 //! 命令按业务子系统拆分为四个子模块，每个子模块对应一个前端功能域：
 //!
-//! - `config`：配置管理命令（`get_config` / `update_config` /
+//! - `config`：配置管理命令（`get_config` / `update_config` / `patch_config` /
 //!   `get_arrangement` / `update_arrangement`）
 //! - `system`：系统级命令（`get_displays` / `get_memory_report` /
-//!   `report_lifecycle_mark` / `check_desktop_status` / `set_interaction_mode` /
-//!   `open_file_dialog` / `toggle_auto_start` / `get_auto_start_status`）
+//!   `report_lifecycle_mark` / `check_desktop_status` / `get_interaction_mode` /
+//!   `set_interaction_mode` / `open_file_dialog` / `toggle_auto_start` /
+//!   `get_auto_start_status`）
 //! - `wallpaper`：壁纸生命周期命令（`get_wallpapers` / `reorder_wallpapers` /
 //!   `add_wallpaper` / `remove_wallpaper` / `set_wallpaper` /
-//!   `pause_wallpaper` / `resume_wallpaper` / `set_volume` / `toggle_mute` /
-//!   `get_wallpaper_state` / `set_scaling_mode` /
-//!   `set_speed`）
+//!   `pause_wallpaper` / `resume_wallpaper` / `apply_playback_setting` /
+//!   `apply_scaling_mode` / `get_wallpaper_state`；SD-47 已下线旧
+//!   `toggle_mute` / `set_scaling_mode`，旧播放写命令 `set_volume` /
+//!   `set_mute` / `set_speed` 也已下线，播放设置统一走
+//!   `apply_playback_setting`）
 //! - `rotation`：轮播命令（`get_rotation_config` / `update_rotation_config` /
 //!   `list_pools` / `create_pool` / `update_pool` / `delete_pool` /
 //!   `reorder_pools` / `get_unit_states` / `set_active_pool` /
@@ -45,18 +48,18 @@
 //!     update_config,
 //!     get_arrangement,
 //!     update_arrangement,
-//!     set_volume,
-//!     toggle_mute,
+//!     apply_playback_setting,
+//!     apply_scaling_mode,
 //!     set_interaction_mode,
+//!     get_interaction_mode,
 //!     get_displays,
 //!     get_memory_report,
+//!     get_startup_notices,
 //!     report_lifecycle_mark,
 //!     get_wallpaper_state,
 //!     open_file_dialog,
 //!     toggle_auto_start,
 //!     get_auto_start_status,
-//!     set_scaling_mode,
-//!     set_speed,
 //!     check_desktop_status,
 //!     get_rotation_config,
 //!     update_rotation_config,
@@ -108,12 +111,11 @@
 //!   错误对象（含 code/message），便于按错误类型分支处理。
 //! - **布尔属性 toggle/set 配对**：布尔型属性的切换/设置统一用 `toggle_xxx`
 //!   （无参，返回切换后的新状态）与 `set_xxx`（传 `bool`，显式设置）配对。
-//!   本 crate 命名存在差异：`toggle_mute` 因频繁切换用 toggle，而
-//!   `set_interaction_mode` 因状态语义明确用 set。新增布尔属性命令时按
-//!   使用频率选择：高频切换用 toggle，状态明确用 set。
-//! - **作用对象为当前活跃壁纸的命令**：`set_volume` / `set_speed` 作用于
-//!   `display_id` 上当前活跃壁纸，`display_id` 为 `None` / 空串时由
-//!   `resolve_display_id` 回退到首个活跃壁纸。
+//!   目前布尔属性以显式目标值 `set_*`（如 `set_interaction_mode`）为主，避免
+//!   并发/界面短暂不一致时取反方向出错（SD-47 已下线 `toggle_mute`）。
+//! - **作用对象为当前活跃壁纸的命令**：`pause_wallpaper` / `resume_wallpaper` /
+//!   `get_wallpaper_state` 作用于 `display_id` 上当前活跃壁纸，`display_id` 为
+//!   `None` / 空串时由 `resolve_display_id` 回退到首个活跃壁纸。
 
 pub mod config;
 pub mod rotation;

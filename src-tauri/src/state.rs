@@ -8,7 +8,7 @@ use mirrorstar_core::{
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 /// 应用状态
 ///
@@ -25,13 +25,14 @@ use tauri::AppHandle;
 ///
 /// # 锁获取路径审查
 ///
-/// - `set_wallpaper` 命令：通过 `spawn_blocking` 获取 engine 锁（`blocking_lock`），
-///   engine 内部获取 `desktop` 锁，符合 engine → desktop 顺序。
+/// - `set_wallpaper` 命令：Native 路由通过 `spawn_blocking` 获取 engine 锁
+///   （`blocking_lock`）执行系统 API；WorkerW 路由由共享切换编排分阶段短持锁
+///   （锁外构建渲染器），engine 内部获取 `desktop` 锁，符合 engine → desktop 顺序。
 /// - `remove_wallpaper` 命令：获取 engine 锁，内部 `close_wallpaper_by_path`
 ///   → `close_wallpaper` 获取 desktop 锁，符合顺序。
 /// - `perform_shutdown_blocking`：在 `RunEvent::ExitRequested` 中获取 engine 锁（T04：3s 超时），`shutdown()` 内部清理 pause_senders。
-/// - `set_scaling_mode` / `set_speed`：仅获取 engine 锁
-///   （`set_scaling_mode` 内部可能调用 `set_wallpaper` 再获取 desktop 锁，符合顺序）。
+/// - `apply_playback_setting` / `apply_scaling_mode`：仅获取 engine 锁
+///   （视频缩放重走共享编排在锁外构建后换槽；engine 内部获取 desktop 锁，符合顺序）。
 ///
 /// # 已知例外（无死锁风险）
 ///
@@ -47,8 +48,8 @@ use tauri::AppHandle;
 ///
 /// # 注意事项
 ///
-/// 快速路径命令（`pause_wallpaper` / `resume_wallpaper` / `set_volume` /
-/// `toggle_mute`）获取 engine 锁后调用 `*_fast` 方法。托盘菜单通过全局
+/// 快速路径命令（`pause_wallpaper` / `resume_wallpaper` / `get_wallpaper_state`）
+/// 获取 engine 锁后调用 `*_fast` 方法。托盘菜单通过全局
 /// `SHARED_ENGINE` 使用 `blocking_lock()` 获取 engine 锁。Win32 回调（全屏
 /// 检测 `win_event_callback`、电源监控 `handle_power_status_change`）
 /// 运行于 Win32 消息循环 / 窗口过程回调上下文（`DispatchMessageW` /
@@ -136,27 +137,85 @@ pub struct AppState {
     /// 托盘"纯净壁纸（按任意键退出）"勾选项引用，用于进入/退出模式后同步勾选态
     /// （见 `platform::pure_mode::set_checked`，须在非主线程调用 `set_checked`）
     pub tray_pure_mode_item: OnceLock<tauri::menu::CheckMenuItem<tauri::Wry>>,
+    /// 启动期一次性通知（SD-13）：无音频设备降级标记。
+    ///
+    /// UI 子进程按需拉起，`audio-disabled` 等启动期事件在 UI 未运行时 emit 即永久丢失；
+    /// 持久化到 AppState，UI 启动快照经 `get_startup_notices` 补拉。
+    pub(crate) startup_audio_disabled: AtomicBool,
+    /// 启动期一次性通知（SD-13）：配置 / 壁纸库加载失败报文（仅保留最近若干条）。
+    pub(crate) startup_config_errors: Mutex<Vec<String>>,
 }
 
-/// 同步托盘「暂停/恢复壁纸」菜单状态与文本（SD-50）。
+/// 启动期一次性通知快照（SD-13，`get_startup_notices` 返回值）。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct StartupNotices {
+    /// 无音频设备，音量 / 静音控件应禁用。
+    pub audio_disabled: bool,
+    /// 配置 / 壁纸库加载失败的用户可读报文（回退默认配置时产生）。
+    pub config_load_errors: Vec<String>,
+}
+
+impl AppState {
+    /// 读取启动期一次性通知快照（SD-13）。
+    ///
+    /// `config_load_errors` 一次性消费（drain）：已交付给 UI 启动快照并弹出 Toast 的
+    /// 配置错误不再在下次重开窗口时重复弹出。音频降级标记保持只读（能力状态，长期有效）。
+    pub(crate) fn startup_notices(&self) -> StartupNotices {
+        StartupNotices {
+            audio_disabled: self.startup_audio_disabled.load(Ordering::Acquire),
+            config_load_errors: self
+                .startup_config_errors
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// 同步托盘「暂停/恢复壁纸」菜单状态与文本（SD-50 / SD-52）。
 ///
-/// 供 UI 侧 `resume_wallpaper` 解除托盘暂停位（`PauseReason::TRAY`）后调用：
-/// `tray_paused` 与菜单文本必须与引擎位图保持一致，否则托盘下次点击方向与文本均错位。
-/// 菜单 `set_text` 会阻塞等待主线程，故经 `spawn_blocking` 在非主线程调用。
+/// 供 UI 侧 `resume_wallpaper` 解除托盘暂停位、托盘菜单点击及自动暂停 / 恢复
+/// （全屏 / 电池）等路径统一调用：`tray_paused` 与菜单文本必须与引擎全局暂停位图
+/// 保持一致，否则托盘下次点击方向与文本均错位。状态未变化时直接返回（幂等）。
+/// 菜单 `set_text` 会阻塞等待主线程，故在独立 OS 线程调用。
+///
+/// 注意：本函数会被全屏 Win32 回调线程 / 后台恢复线程（非 Tokio 线程上下文）调用，
+/// 不能使用 `tokio::task::spawn_blocking`（无 reactor 会 panic 并杀死回调线程）。
 pub(crate) fn sync_tray_pause_ui(state: &AppState, paused: bool) {
-    state.tray_paused.store(paused, Ordering::SeqCst);
+    if state.tray_paused.swap(paused, Ordering::SeqCst) == paused {
+        return;
+    }
     let text = if paused {
         "恢复壁纸"
     } else {
         "暂停壁纸"
     };
     if let Some(item) = state.tray_pause_resume_item.get().cloned() {
-        tokio::task::spawn_blocking(move || {
-            if let Err(e) = item.set_text(text) {
-                tracing::warn!(error = %e, "同步托盘菜单文本失败");
-            }
-        });
+        if let Err(e) = std::thread::Builder::new()
+            .name("tray-pause-sync".to_string())
+            .spawn(move || {
+                if let Err(e) = item.set_text(text) {
+                    tracing::warn!(error = %e, "同步托盘菜单文本失败");
+                }
+            })
+        {
+            tracing::warn!(error = %e, "启动托盘菜单文本同步线程失败");
+        }
     }
+}
+
+/// 按引擎全局暂停位图同步托盘菜单（SD-52）。
+///
+/// 供 Win32 回调 / 后台线程共享的暂停恢复 helper 在释放 engine 锁后调用；通过全局
+/// `SHARED_APP_HANDLE` 取 `AppState`（尚未完成 setup 时静默跳过）。
+pub(crate) fn sync_tray_pause_ui_from_engine(paused: bool) {
+    let Some(app) = SHARED_APP_HANDLE.get() else {
+        return;
+    };
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    sync_tray_pause_ui(&state, paused);
 }
 
 // ── Global Statics ──────────────────────────────────────────────────────────
@@ -764,7 +823,12 @@ pub(crate) fn try_pause_all_fast(reason: PauseReason) -> Option<Vec<String>> {
             return None;
         }
     };
-    Some(engine.pause_all_fast(reason).unwrap_or_default())
+    let failed = engine.pause_all_fast(reason).unwrap_or_default();
+    // SD-52：暂停后按引擎位图同步托盘文本 / tray_paused。
+    let paused = !engine.pause_reasons_snapshot().is_empty();
+    drop(engine);
+    sync_tray_pause_ui_from_engine(paused);
+    Some(failed)
 }
 
 /// 尝试触发桌面层自愈（事件驱动入口与 300s 兜底轮询的唯一共享入口）
@@ -840,6 +904,13 @@ pub(crate) fn try_resume_all_fast(reason: PauseReason) -> Option<Vec<String>> {
         tracing::warn!(reason = ?reason, "纯净壁纸模式运行中，跳过壁纸暂停/恢复/终止处置（模式退出后会补跑判定）");
         return None;
     }
+    // SD-46：与姐妹 helper（try_pause_all_fast / try_heal_desktop_layer /
+    // terminate_all_fast_blocking / resume_all_fast_blocking）保持同款原子交换守卫，
+    // 避免换槽 build 阶段并发恢复导致旧渲染器状态抖动；返回 None 由周期复查重试。
+    if atomic_swap_in_progress() {
+        tracing::warn!(reason = ?reason, "原子交换进行中，跳过 resume_all_fast（事件会重复触发）");
+        return None;
+    }
     let engine = SHARED_ENGINE.get()?;
     let mut engine = match engine.try_lock() {
         Ok(e) => e,
@@ -853,6 +924,10 @@ pub(crate) fn try_resume_all_fast(reason: PauseReason) -> Option<Vec<String>> {
         }
     };
     let failed = engine.resume_all_fast(reason).unwrap_or_default();
+    // SD-52：恢复后按位图同步托盘（其他暂停原因仍活跃 / 部分失败回置位时保持暂停文本）。
+    let paused = !engine.pause_reasons_snapshot().is_empty();
+    drop(engine);
+    sync_tray_pause_ui_from_engine(paused);
     // B3 / DR-38：恢复成功后唤醒调度器重算 deadline（不补时）。即使部分失败，
     // 提示成本极低；调度器会重读暂停位图自行判断，无需精确判定位图已空。
     notify_scheduler_wake();
@@ -902,6 +977,10 @@ pub(crate) fn resume_all_fast_blocking(reason: PauseReason) -> Option<Vec<String
     // （如 set_wallpaper 短暂持锁），保证恢复不因锁忙被偶发跳过。
     let mut engine = engine.blocking_lock();
     let failed = engine.resume_all_fast(reason).unwrap_or_default();
+    // SD-52：恢复后按位图同步托盘文本 / tray_paused。
+    let paused = !engine.pause_reasons_snapshot().is_empty();
+    drop(engine);
+    sync_tray_pause_ui_from_engine(paused);
     // B3 / DR-38：恢复成功后唤醒调度器重算 deadline（不补时）。
     notify_scheduler_wake();
     Some(failed)
@@ -950,12 +1029,15 @@ where
     }
     // 锁作用域内只做状态读取与终止；写入系统静态壁纸必须等锁释放后执行，
     // 避免 `set_native_wallpaper`（内部可能访问 COM / 桌面）持有 engine 锁阻塞其他命令。
-    let (failed, no_live) = {
+    let (failed, no_live, paused) = {
         let failed = engine.terminate_all_fast(reason).unwrap_or_default();
         let no_live = !engine.has_live_wallpaper_window();
-        (failed, no_live)
+        let paused = !engine.pause_reasons_snapshot().is_empty();
+        (failed, no_live, paused)
     };
     drop(engine);
+    // SD-52：全屏终止后按位图同步托盘文本 / tray_paused。
+    sync_tray_pause_ui_from_engine(paused);
 
     // 写入前二次校验：释放锁后全屏恢复 / 手动切换可能已并发启动并重建壁纸窗口。
     // `try_lock` 取不到锁（有并发操作进行中）或已有存活窗口时跳过写入，避免
@@ -1031,7 +1113,12 @@ where
         );
         return None;
     }
-    Some(engine.pause_all_fast(reason).unwrap_or_default())
+    let failed = engine.pause_all_fast(reason).unwrap_or_default();
+    // SD-52：暂停后按引擎位图同步托盘文本 / tray_paused。
+    let paused = !engine.pause_reasons_snapshot().is_empty();
+    drop(engine);
+    sync_tray_pause_ui_from_engine(paused);
+    Some(failed)
 }
 
 /// 退出清理辅助：take 线程 ID 并向消息循环线程 PostThreadMessage WM_QUIT 唤醒退出
@@ -1686,6 +1773,33 @@ mod tests {
                 "共享 helper {name} 函数体内应含 {needle} 纯模式守卫"
             );
         }
+    }
+
+    /// 托盘菜单文本同步不得依赖 Tokio runtime（全屏/Power 等非 Tokio 后台线程
+    /// 调用时 `tokio::task::spawn_blocking` 会 panic 并中断暂停/恢复流程）。
+    #[test]
+    fn sync_tray_pause_ui_spawns_os_thread_without_tokio_runtime() {
+        let source = include_str!("state.rs");
+        let sig = ["pub(crate) fn ", "sync_tray_pause_ui("].join("");
+        let start = source
+            .find(&sig)
+            .unwrap_or_else(|| panic!("源码应含 {sig}"));
+        let rest = &source[start..];
+        let next_sig = ["\npub(crate) ", "fn "].join("");
+        let end = rest
+            .find(&next_sig)
+            .map(|o| start + o)
+            .unwrap_or(source.len());
+        let body = &source[start..end];
+        assert!(
+            body.contains("std::thread::Builder::new()"),
+            "sync_tray_pause_ui 应使用独立 OS 线程同步菜单文本"
+        );
+        let forbidden = ["tokio::task::", "spawn_blocking"].join("");
+        assert!(
+            !body.contains(&forbidden),
+            "sync_tray_pause_ui 不得依赖 Tokio spawn_blocking（非 Tokio 线程会 panic）"
+        );
     }
 
     /// 退出清理须先卸载纯净壁纸模式输入钩子线程（避免残留低级键盘/鼠标钩子

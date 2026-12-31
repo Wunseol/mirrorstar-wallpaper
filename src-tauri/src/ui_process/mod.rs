@@ -71,7 +71,7 @@ use std::ffi::c_void;
 use std::io::{BufReader, BufWriter};
 use std::os::windows::io::AsRawHandle;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tauri::AppHandle;
@@ -103,6 +103,9 @@ pub const IDLE_TICK_SECS: u64 = 30;
 /// 握手超时：`mirrorstar-ui.exe` 冷启动（加载 Slint + 软件渲染）可能较慢，给足余量；
 /// 超时即判定异常并终止，避免壳侧无限等待。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 握手分片轮询间隔（SD-34）：握手在不持 `state` 锁的情况下分片等待，每片之间检查
+/// 是否已被 `shutdown()` 取消，使退出路径最多等待一个分片即可中止（而非 10s 超时）。
+const HANDSHAKE_POLL: Duration = Duration::from_millis(100);
 /// 协议泵轮询间隔：用于在无消息时周期性检查退出/停止条件，避免无限阻塞。
 const PUMP_POLL: Duration = Duration::from_millis(1000);
 /// 托盘左键切换的最小间隔：吞掉双击/系统级重复点击，避免窗口来回闪动。
@@ -309,10 +312,40 @@ struct RunningUi {
     _job: Option<UiJobGuard>,
 }
 
+/// 已 spawn、待握手/登记的 UI 子进程（SD-34：与锁分离，握手阶段不持锁）。
+struct SpawnedUi {
+    pid: u32,
+    child: Child,
+    writer: Arc<Mutex<BufWriter<std::process::ChildStdin>>>,
+    receiver: MessageReceiver,
+    job: Option<UiJobGuard>,
+}
+
+/// UI 进程槽位状态机（SD-34）。
+///
+/// 冷启动握手可能长达 [`HANDSHAKE_TIMEOUT`]（UI 加载慢 / 卡死），因此握手期间只写入
+/// `Starting` 占位并**释放锁**：`is_running` / `running_pid` / `send` 等只读查询只做
+/// 短暂加锁，不会被握手阻塞（否则主线程托盘路径与事件转发线程会被卡住数秒）。
+enum UiState {
+    /// 未运行。
+    Stopped,
+    /// 冷启动握手进行中：子进程已 spawn（`pid` 可用），握手由认领启动权的线程在锁外执行。
+    Starting { pid: u32, cancelled: bool },
+    /// 握手完成，协议泵运行中。
+    Running(RunningUi),
+}
+
+/// 给定的启动占位是否仍属于 `pid` 且未被取消。
+fn starting_claim_active(state: &UiState, pid: u32) -> bool {
+    matches!(state, UiState::Starting { pid: p, cancelled: false } if *p == pid)
+}
+
 /// UI 子进程管理器。
 pub struct UiProcessManager {
-    /// 至多一个运行实例；`None` = 未运行。
-    inner: Mutex<Option<RunningUi>>,
+    /// 至多一个运行实例的槽位状态机。
+    state: Mutex<UiState>,
+    /// `Starting` 结束（`Running` / `Stopped`）时唤醒并发 `ensure_running` 的等待者。
+    state_cv: Condvar,
     /// 已解析的可执行文件路径。
     exe: std::path::PathBuf,
     /// 空闲退出阈值。
@@ -324,31 +357,38 @@ pub struct UiProcessManager {
 impl UiProcessManager {
     fn new(exe: std::path::PathBuf, idle_timeout: Duration) -> Self {
         Self {
-            inner: Mutex::new(None),
+            state: Mutex::new(UiState::Stopped),
+            state_cv: Condvar::new(),
             exe,
             idle_timeout,
             last_hidden_at: Mutex::new(None),
         }
     }
 
+    /// 加锁读取槽位状态（中毒恢复，与其余锁一致）。
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, UiState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 是否有 UI 进程在运行。
+    ///
+    /// 仅 `Running` 视为运行：`Starting` 握手尚未完成，事件惰性丢弃（不写入尚未
+    /// 完成握手的管道）。锁只在读取时短暂持有，不会被冷启动握手阻塞（SD-34）。
     pub fn is_running(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        matches!(&*self.lock_state(), UiState::Running(_))
     }
 
     /// 当前运行实例的 pid；未运行时 `None`。
     ///
     /// 用于托盘路径的**精确前台授权**（`AllowSetForegroundWindow(pid)`）：
-    /// 冷启动时拿不到 pid，交由 UI 侧的 `AttachThreadInput` 兜底。
+    /// `Starting` 阶段 pid 已确定（子进程已 spawn），同样返回以便冷启动期间再次
+    /// 唤起也能授权。
     pub fn running_pid(&self) -> Option<u32> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|running| running.pid)
+        match &*self.lock_state() {
+            UiState::Running(running) => Some(running.pid),
+            UiState::Starting { pid, .. } => Some(*pid),
+            UiState::Stopped => None,
+        }
     }
 
     /// 请求显示主窗口：确保进程已拉起，然后发送 `Show` 控制消息。
@@ -410,13 +450,111 @@ impl UiProcessManager {
     }
 
     /// 确保 UI 进程在运行：已在运行则直接返回其 pid；否则 spawn + 握手 + 启泵。
+    ///
+    /// # 锁范围（SD-34）
+    ///
+    /// 仅 spawn 与状态登记短暂持锁；最长 [`HANDSHAKE_TIMEOUT`] 的 Hello 握手在锁外执行
+    /// （槽位以 `Starting` 占位）。并发的 `ensure_running` 在 `state_cv` 上等待占位落地
+    /// 后复用同一实例，仍保证「至多一个实例」；`is_running` / `running_pid` 只短暂加锁，
+    /// 不会被慢冷启动阻塞。
     fn ensure_running(self: &Arc<Self>, app: &AppHandle) -> Result<u32, MirrorStarError> {
-        // 全程持锁：串行化并发拉起，天然保证"至多一个实例"。
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(running) = guard.as_ref() {
-            return Ok(running.pid);
-        }
+        // 阶段 1（持锁，短）：复用运行实例 / 等待并发冷启动握手结束 / 认领启动权 spawn。
+        let spawned = {
+            let mut state = self.lock_state();
+            loop {
+                match &*state {
+                    UiState::Running(running) => return Ok(running.pid),
+                    UiState::Starting { .. } => {
+                        state = self.state_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                    UiState::Stopped => break,
+                }
+            }
+            let spawned = self.spawn_child()?;
+            *state = UiState::Starting {
+                pid: spawned.pid,
+                cancelled: false,
+            };
+            spawned
+        };
+        let SpawnedUi {
+            pid,
+            mut child,
+            writer,
+            receiver,
+            job,
+        } = spawned;
 
+        // 阶段 2（不持锁）：Hello 握手。分片轮询以响应 shutdown 取消。
+        let hello = match self.perform_handshake(&writer, &receiver, pid) {
+            Ok(hello) => hello,
+            Err(e) => {
+                if self.starting_cancelled(pid) {
+                    tracing::info!(pid, "UI 进程冷启动已被 shutdown 取消，回收子进程");
+                } else {
+                    tracing::error!(error = %e, "等待 UI 进程握手超时或失败");
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                self.finish_starting(pid);
+                return Err(e);
+            }
+        };
+        tracing::info!(
+            pid,
+            client = %hello.client,
+            capabilities = hello.capabilities,
+            "UI 进程握手成功"
+        );
+
+        // 阶段 3（持锁，短）：登记 Running 并启动协议泵线程。
+        let mut state = self.lock_state();
+        if !starting_claim_active(&state, pid) {
+            // 握手完成前已被 shutdown 取消：回收子进程并保持 Stopped。
+            drop(state);
+            tracing::info!(pid, "UI 进程握手完成时已被取消（shutdown），回收子进程");
+            let _ = child.kill();
+            let _ = child.wait();
+            self.finish_starting(pid);
+            return Err(MirrorStarError::ProcessSpawnFailed(
+                "UI 进程冷启动在握手期间被取消".to_string(),
+            ));
+        }
+        *state = UiState::Running(RunningUi {
+            pid,
+            child,
+            writer: writer.clone(),
+            _job: job,
+        });
+
+        // 协议泵线程：持续消费 UI → 壳 的请求并回响应；UI 侧上报的窗口可见性控制在此更新计时。
+        // 用 `Weak` 回指管理器，避免"管理器 → 线程 → 管理器"的强引用环。
+        let weak = Arc::downgrade(self);
+        let app_for_pump = app.clone();
+        let pump = std::thread::Builder::new()
+            .name("mirrorstar-ui-pump".to_string())
+            .spawn(move || pump_loop(receiver, writer, app_for_pump, weak, pid));
+        if let Err(e) = pump {
+            tracing::error!(error = %e, "启动 UI 协议泵线程失败，回收进程");
+            if let UiState::Running(mut running) = std::mem::replace(&mut *state, UiState::Stopped)
+            {
+                let _ = running.child.kill();
+                let _ = running.child.wait();
+            }
+            self.state_cv.notify_all();
+            return Err(MirrorStarError::ProcessSpawnFailed(format!(
+                "启动协议泵线程失败: {}",
+                e
+            )));
+        }
+        self.state_cv.notify_all();
+        Ok(pid)
+    }
+
+    /// spawn UI 子进程并搭好管道 / 读取线程 / Job 守卫（仍处于 `Stopped` 时调用）。
+    ///
+    /// 任一步失败均回收已 spawn 的子进程并返回错误，不修改槽位状态。
+    fn spawn_child(&self) -> Result<SpawnedUi, MirrorStarError> {
         let mut child = Command::new(&self.exe)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -447,106 +585,126 @@ impl UiProcessManager {
         }
 
         // 取管道句柄（piped 时必存在）。
-        let stdin = child.stdin.take().ok_or_else(|| {
-            let _ = child.kill();
-            MirrorStarError::ProcessSpawnFailed("UI 进程 stdin 管道缺失".to_string())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            let _ = child.kill();
-            MirrorStarError::ProcessSpawnFailed("UI 进程 stdout 管道缺失".to_string())
-        })?;
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(MirrorStarError::ProcessSpawnFailed(
+                    "UI 进程 stdin 管道缺失".to_string(),
+                ));
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(MirrorStarError::ProcessSpawnFailed(
+                    "UI 进程 stdout 管道缺失".to_string(),
+                ));
+            }
+        };
         let writer = Arc::new(Mutex::new(BufWriter::new(stdin)));
         // 读取端交给 Task 1 的带超时接收器（独立读取线程）。
         let receiver = MessageReceiver::spawn(BufReader::new(stdout));
+        Ok(SpawnedUi {
+            pid,
+            child,
+            writer,
+            receiver,
+            job,
+        })
+    }
 
-        // 握手：双方各发一次、各读一次 Hello。
+    /// 执行 Hello 握手（不持 `state` 锁，最长 [`HANDSHAKE_TIMEOUT`]）。
+    ///
+    /// 双方各发一次、各读一次 Hello。等待分片为 [`HANDSHAKE_POLL`]，每片之间检查
+    /// 启动占位是否已被 `shutdown()` 取消，保证退出路径不被慢启动拖住。
+    fn perform_handshake(
+        &self,
+        writer: &Arc<Mutex<BufWriter<std::process::ChildStdin>>>,
+        receiver: &MessageReceiver,
+        pid: u32,
+    ) -> Result<Hello, MirrorStarError> {
         let our_hello = UiMessage::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
             capabilities: capability::EVENT_PUSH | capability::REQUEST_RESPONSE,
             client: "mirrorstar-wallpaper".to_string(),
         });
-        if let Err(e) = self.write_to(&writer, &our_hello) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
-        }
-        match receiver.recv_timeout(HANDSHAKE_TIMEOUT) {
-            Ok(UiMessage::Hello(hello)) => {
-                if hello.protocol_version != PROTOCOL_VERSION {
-                    // 版本不匹配：双方以明确错误终止并记录日志。
-                    tracing::error!(
-                        their = hello.protocol_version,
-                        ours = PROTOCOL_VERSION,
-                        client = %hello.client,
-                        "UI 协议版本不匹配，终止本次握手"
-                    );
-                    let _ = child.kill();
-                    let _ = child.wait();
+        self.write_to(writer, &our_hello)?;
+
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        loop {
+            if self.starting_cancelled(pid) {
+                return Err(MirrorStarError::ProcessSpawnFailed(
+                    "UI 进程冷启动被 shutdown 取消".to_string(),
+                ));
+            }
+            let remaining = match deadline.checked_duration_since(Instant::now()) {
+                Some(remaining) => remaining,
+                None => {
+                    return Err(MirrorStarError::IpcTimeout(format!(
+                        "等待 UI 协议消息超时（{}ms）",
+                        HANDSHAKE_TIMEOUT.as_millis()
+                    )))
+                }
+            };
+            match receiver.recv_timeout(remaining.min(HANDSHAKE_POLL)) {
+                Ok(UiMessage::Hello(hello)) => {
+                    if hello.protocol_version != PROTOCOL_VERSION {
+                        // 版本不匹配：双方以明确错误终止并记录日志。
+                        tracing::error!(
+                            their = hello.protocol_version,
+                            ours = PROTOCOL_VERSION,
+                            client = %hello.client,
+                            "UI 协议版本不匹配，终止本次握手"
+                        );
+                        return Err(MirrorStarError::IpcError(format!(
+                            "UI 协议版本不匹配（UI={} 壳={}）",
+                            hello.protocol_version, PROTOCOL_VERSION
+                        )));
+                    }
+                    return Ok(hello);
+                }
+                Ok(other) => {
                     return Err(MirrorStarError::IpcError(format!(
-                        "UI 协议版本不匹配（UI={} 壳={}）",
-                        hello.protocol_version, PROTOCOL_VERSION
+                        "握手期间收到非 Hello 消息: {:?}",
+                        other
                     )));
                 }
-                tracing::info!(
-                    pid,
-                    client = %hello.client,
-                    capabilities = hello.capabilities,
-                    "UI 进程握手成功"
-                );
-            }
-            Ok(other) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(MirrorStarError::IpcError(format!(
-                    "握手期间收到非 Hello 消息: {:?}",
-                    other
-                )));
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "等待 UI 进程握手超时或失败");
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
+                Err(MirrorStarError::IpcTimeout(_)) => continue,
+                Err(e) => return Err(e),
             }
         }
-
-        *guard = Some(RunningUi {
-            pid,
-            child,
-            writer: writer.clone(),
-            _job: job,
-        });
-
-        // 协议泵线程：持续消费 UI → 壳 的请求并回响应；UI 侧上报的窗口可见性控制在此更新计时。
-        // 用 `Weak` 回指管理器，避免"管理器 → 线程 → 管理器"的强引用环。
-        let weak = Arc::downgrade(self);
-        let app_for_pump = app.clone();
-        let pump = std::thread::Builder::new()
-            .name("mirrorstar-ui-pump".to_string())
-            .spawn(move || pump_loop(receiver, writer, app_for_pump, weak, pid));
-        if let Err(e) = pump {
-            tracing::error!(error = %e, "启动 UI 协议泵线程失败，回收进程");
-            if let Some(running) = guard.take() {
-                let mut running = running;
-                let _ = running.child.kill();
-                let _ = running.child.wait();
-            }
-            return Err(MirrorStarError::ProcessSpawnFailed(format!(
-                "启动协议泵线程失败: {}",
-                e
-            )));
-        }
-
-        Ok(pid)
     }
 
-    /// 发送一条协议消息到 UI 进程（未运行时 `IpcNotConnected`）。
+    /// 指定启动占位是否已失效（被 shutdown 取消或状态已非本 pid 的 Starting）。
+    fn starting_cancelled(&self, pid: u32) -> bool {
+        !starting_claim_active(&self.lock_state(), pid)
+    }
+
+    /// 把仍属于 `pid` 的 `Starting` 占位回落为 `Stopped` 并唤醒等待者。
+    fn finish_starting(&self, pid: u32) {
+        let mut state = self.lock_state();
+        if matches!(&*state, UiState::Starting { pid: p, .. } if *p == pid) {
+            *state = UiState::Stopped;
+            self.state_cv.notify_all();
+        }
+    }
+
+    /// 发送一条协议消息到 UI 进程（未运行或握手未完成时 `IpcNotConnected`）。
     pub fn send(&self, message: &UiMessage) -> Result<(), MirrorStarError> {
         let writer = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_ref() {
-                Some(running) => running.writer.clone(),
-                None => {
+            let state = self.lock_state();
+            match &*state {
+                UiState::Running(running) => running.writer.clone(),
+                UiState::Starting { .. } => {
+                    return Err(MirrorStarError::IpcNotConnected(
+                        "UI 进程尚未完成握手".to_string(),
+                    ))
+                }
+                UiState::Stopped => {
                     return Err(MirrorStarError::IpcNotConnected(
                         "UI 进程未运行".to_string(),
                     ))
@@ -607,8 +765,21 @@ impl UiProcessManager {
         let _ = self.send(&exit);
 
         let running = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
+            let mut state = self.lock_state();
+            match &mut *state {
+                UiState::Running(_) => match std::mem::replace(&mut *state, UiState::Stopped) {
+                    UiState::Running(running) => Some(running),
+                    _ => None,
+                },
+                UiState::Starting { cancelled, .. } => {
+                    // 冷启动握手进行中（SD-34）：置取消位并唤醒等待者；握手线程在下一
+                    // 分片轮询（≤ HANDSHAKE_POLL）发现取消后自行回收子进程并回落 Stopped。
+                    *cancelled = true;
+                    self.state_cv.notify_all();
+                    None
+                }
+                UiState::Stopped => None,
+            }
         };
         if let Some(mut running) = running {
             // 给正常退出留极短窗口，随后强制终止兜底（进程已死时 kill 返回 Err，忽略）。
@@ -622,10 +793,15 @@ impl UiProcessManager {
     /// 泵线程退出回调：若退出的是当前实例，则回收句柄并清除计时。
     fn on_pump_exit(&self, pid: u32) {
         let running = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.as_ref() {
-                Some(running) if running.pid == pid => guard.take(),
-                _ => None,
+            let mut state = self.lock_state();
+            let is_current = matches!(&*state, UiState::Running(running) if running.pid == pid);
+            if is_current {
+                match std::mem::replace(&mut *state, UiState::Stopped) {
+                    UiState::Running(running) => Some(running),
+                    _ => None,
+                }
+            } else {
+                None
             }
         };
         if let Some(mut running) = running {
@@ -776,5 +952,105 @@ mod tests {
             Some(Duration::from_secs(600)),
             timeout
         ));
+    }
+
+    #[test]
+    fn starting_state_does_not_block_read_only_queries() {
+        // SD-34：冷启动握手在锁外执行（Starting 占位），is_running / running_pid /
+        // send 均只短暂加锁，不会被最长 10s 的握手阻塞。
+        let manager = Arc::new(UiProcessManager::new(
+            std::path::PathBuf::from("nonexistent-mirrorstar-ui.exe"),
+            Duration::from_secs(300),
+        ));
+        *manager.lock_state() = UiState::Starting {
+            pid: 4321,
+            cancelled: false,
+        };
+
+        let start = Instant::now();
+        let running = manager.is_running();
+        let pid = manager.running_pid();
+        let send_result = manager.send(&UiMessage::Control(UiControl {
+            action: ControlAction::Show,
+        }));
+        let elapsed = start.elapsed();
+
+        assert!(
+            !running,
+            "Starting（握手未完成）不视为运行：事件转发惰性丢弃"
+        );
+        assert_eq!(pid, Some(4321), "Starting 阶段 pid 已可用于前台授权");
+        assert!(
+            matches!(send_result, Err(MirrorStarError::IpcNotConnected(_))),
+            "握手未完成时 send 应返回 IpcNotConnected 而非阻塞，实际: {:?}",
+            send_result
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "只读查询不得被握手占位阻塞，实际耗时: {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn shutdown_during_starting_marks_cancelled_and_wakes_waiters() {
+        // SD-34：握手期间调用 shutdown → 置 cancelled 并唤醒等待者，
+        // 由握手线程回收子进程后回落 Stopped。
+        let manager = Arc::new(UiProcessManager::new(
+            std::path::PathBuf::from("nonexistent-mirrorstar-ui.exe"),
+            Duration::from_secs(300),
+        ));
+        *manager.lock_state() = UiState::Starting {
+            pid: 77,
+            cancelled: false,
+        };
+        assert!(!manager.starting_cancelled(77));
+
+        manager.shutdown();
+
+        {
+            let state = manager.lock_state();
+            assert!(
+                matches!(
+                    &*state,
+                    UiState::Starting {
+                        pid: 77,
+                        cancelled: true
+                    }
+                ),
+                "shutdown 应标记 Starting 取消"
+            );
+            assert!(
+                !starting_claim_active(&state, 77),
+                "取消后的占位不得再被视为有效启动"
+            );
+        }
+        assert!(
+            manager.starting_cancelled(77),
+            "取消后握手分片应能观察到取消"
+        );
+
+        // 握手线程清理：回落 Stopped 并唤醒等待者。
+        manager.finish_starting(77);
+        assert!(matches!(*manager.lock_state(), UiState::Stopped));
+        assert_eq!(manager.running_pid(), None);
+    }
+
+    #[test]
+    fn spawn_child_failure_keeps_state_stopped() {
+        // 可执行文件不存在 → spawn 失败返回 Err，槽位保持 Stopped（不残留 Starting）。
+        let manager = UiProcessManager::new(
+            std::path::PathBuf::from("nonexistent-mirrorstar-ui.exe"),
+            Duration::from_secs(300),
+        );
+        let err = manager.spawn_child().err();
+        assert!(
+            matches!(err, Some(MirrorStarError::ProcessSpawnFailed(_))),
+            "不存在的可执行文件应返回 ProcessSpawnFailed，实际: {:?}",
+            err
+        );
+        assert!(matches!(*manager.lock_state(), UiState::Stopped));
+        assert!(!manager.is_running());
+        assert_eq!(manager.running_pid(), None);
     }
 }

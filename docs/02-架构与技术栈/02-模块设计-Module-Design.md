@@ -52,7 +52,7 @@ MirrorStar 由 **12 个 `mirrorstar-core` 模块**（真实代码中的 `pub mod
 | 14 | mirrorstar-ui（原生 UI 子进程） | `crates/mirrorstar-ui/` | 二进制 crate（`mirrorstar-ui.exe`） | ✅ 已实现 |
 | 15 | mirrorstar-wp-proc（Web 壁纸子进程） | `crates/mirrorstar-wp-proc/` | **库 crate**（经壳 exe `--wp-proc` 模式运行，**非独立 exe**） | ✅ 已实现 |
 
-> **架构决策**：采用混合进程架构——Web 壁纸运行在壳 exe 的 `--wp-proc` 模式独立子进程；视频壁纸运行在 `mpv.exe` 独立子进程；Image/GIF 在主进程内渲染（GDI 双缓冲线程）；主窗口为独立 `mirrorstar-ui.exe` 子进程。独立看门狗**进程**已移除（空壳 crate 已删除）；存在进程内 `liveness_watchdog` 任务（5s 采样 / 1.3s 确认 / 60s 冷却）做视频停滞自愈。
+> **架构决策**：采用混合进程架构——Web 壁纸运行在壳 exe 的 `--wp-proc` 模式独立子进程；视频壁纸运行在 `mpv.exe` 独立子进程；Image/GIF 在主进程内渲染（GDI 双缓冲线程）；主窗口为独立 `mirrorstar-ui.exe` 子进程。独立看门狗**进程**已移除（空壳 crate 已删除）；存在进程内 `liveness_watchdog` 任务（5s 采样 / 1.3s 确认 / 退避冷却 60s→5min→15min）做视频停滞自愈。
 >
 > **已删除/不存在的模块**：
 > - **input（输入控制）**：已在代码评审 cycle4a 作为死代码删除（生产代码无调用方，交互模式切换由 `wallpaper/manager.rs` 直接调用 renderer 的 `set_interaction_mode`）。
@@ -190,7 +190,7 @@ MirrorStar 由 **12 个 `mirrorstar-core` 模块**（真实代码中的 `pub mod
 - 5 种缩放模式（Fill/Fit/Stretch/Center/Tile）
 - WallpaperMode 双路径（Native/WorkerW）
 - 多显示器位置更新：`set_arrangement` 记录排列，调度器按 `layout::LayoutPlane` 重建/重嵌渲染器；`WallpaperRenderer::set_position` 负责渲染器窗口几何
-- **子进程退出监听**：仅存在 `spawn_proc_exit_monitor`（`wallpaper/mod.rs`）退出监听，监听子进程状态，异常退出时同步 `PauseSender` 共享状态与渲染器 `base.state()`/`hwnd()` 为死亡态（`Terminated` / 无窗口）并 `notify_state_changed` 通知引擎；退出监听线程本身不 respawn，由 `liveness_watchdog` 下一轮（≤5s，60s 冷却）经 `terminated_renderer_ids` / `heal_terminated_renderer` 受控重建（暂停位图 / 纯模式 / 换槽 / 退出中跳过）
+- **子进程退出监听**：仅存在 `spawn_proc_exit_monitor`（`wallpaper/mod.rs`）退出监听，监听子进程状态，异常退出时同步 `PauseSender` 共享状态与渲染器 `base.state()`/`hwnd()` 为死亡态（`Terminated` / 无窗口）并 `notify_state_changed` 通知引擎；退出监听线程本身不 respawn，由 `liveness_watchdog` 下一轮（≤5s，退避冷却 60s→5min→15min）经 `terminated_renderer_ids` / `heal_terminated_renderer` 受控重建（暂停位图 / 纯模式 / 换槽 / 退出中跳过）
 
 **四种渲染器：**
 - **ImageRenderer**：GDI + 双缓冲 + HALFTONE + 专用线程消息循环 + 超屏幕分辨率降采样 + 暂停时释放像素数据
@@ -359,7 +359,7 @@ MirrorStar 由 **12 个 `mirrorstar-core` 模块**（真实代码中的 `pub mod
 - 主消息循环：`GetMessageW` + `WM_WEB_COMMAND`（`WM_USER + 20`）处理
 - 命令处理：Play（导航到源并等待 NavigationCompleted）、Terminate（销毁窗口+退出）、SetPosition（`SetWindowPos` + `SetBounds`）、Pause/Resume/SetVolume/ToggleMute（页面侧 JS 注入；导航进行中先入队，完成后按 FIFO 执行）
 - **COM 初始化**：`CoInitializeEx(None, COINIT_APARTMENTTHREADED)`（STA，与主进程一致）
-- **崩溃隔离**：子进程异常退出时，壳进程 `wallpaper/mod.rs` 的 `spawn_proc_exit_monitor` 会检测到退出并把 `PauseSender` 共享状态与渲染器 `state()`/`hwnd()` 同步为死亡态（`Terminated` / 无窗口）并 `notify_state_changed` 通知引擎；退出监听线程不直接重启，由 `liveness_watchdog` 下一轮经 `heal_terminated_renderer` 受控重建（60s 冷却）
+- **崩溃隔离**：子进程异常退出时，壳进程 `wallpaper/mod.rs` 的 `spawn_proc_exit_monitor` 会检测到退出并把 `PauseSender` 共享状态与渲染器 `state()`/`hwnd()` 同步为死亡态（`Terminated` / 无窗口）并 `notify_state_changed` 通知引擎；退出监听线程不直接重启，由 `liveness_watchdog` 下一轮经 `heal_terminated_renderer` 受控重建（退避冷却 60s→5min→15min）
 
 **IPC 协议（JSON + 换行分隔，与 mpv IPC 传输格式一致）：**
 

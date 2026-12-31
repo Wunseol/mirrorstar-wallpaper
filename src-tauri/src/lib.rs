@@ -8,12 +8,13 @@ mod ui_process;
 // 壁纸切换共享编排（手动「设为壁纸」与轮播共用）。
 mod wallpaper_switch;
 
+use mirrorstar_core::ui_proto::events as ui_events;
 use mirrorstar_core::{
     init_logging, ConfigKind, ConfigLoadError, ConfigManager, DesktopIntegrator, PauseReason,
     VolumeControl, WallpaperEngine,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{Emitter, Manager};
 
@@ -540,7 +541,20 @@ fn emit_config_load_error(app_handle: &tauri::AppHandle, error: &ConfigLoadError
             format!("壁纸库加载失败，已使用空列表：{}", error.message)
         }
     };
-    if let Err(e) = app_handle.emit("config-load-error", &msg) {
+    // SD-13：启动期事件在 UI 子进程未运行时 emit 即丢失 → 同步存入 AppState 供 UI
+    // 启动快照查询（`get_startup_notices`）。仅保留最近 8 条，避免长期运行无限增长；
+    // 读取端一次性 drain，避免同一错误在后续重开窗口时重复弹出。
+    if let Some(state) = app_handle.try_state::<AppState>() {
+        if let Ok(mut errors) = state.startup_config_errors.lock() {
+            errors.push(msg.clone());
+            const MAX_STARTUP_ERRORS: usize = 8;
+            if errors.len() > MAX_STARTUP_ERRORS {
+                let overflow = errors.len() - MAX_STARTUP_ERRORS;
+                errors.drain(..overflow);
+            }
+        }
+    }
+    if let Err(e) = app_handle.emit(ui_events::CONFIG_LOAD_ERROR, &msg) {
         tracing::warn!(error = %e, "emit config-load-error 失败");
     }
 }
@@ -741,6 +755,16 @@ pub fn run() {
     // 启动全屏应用检测
     start_fullscreen_monitor(wallpaper_engine.clone(), config_manager.clone());
 
+    // SD-29：启动时主动补评估一次电源状态（笔记本在电池供电下启动 → 立即应用
+    // pause_on_battery）；此前仅在 PBT_APMPOWERSTATUSCHANGE 事件 / 纯模式退出时评估。
+    // SHARED_ENGINE / SHARED_CONFIG 已由 start_fullscreen_monitor 上方同步 set。
+    if let Err(e) = std::thread::Builder::new()
+        .name("mirrorstar-boot-power-check".to_string())
+        .spawn(crate::platform::power::reevaluate_now)
+    {
+        tracing::warn!(error = %e, "创建启动电源状态评估线程失败");
+    }
+
     // 启动 Explorer 监控（事件驱动）：TaskbarCreated（Explorer 重启）、
     // WorkerW/Progman 销毁、会话解锁、睡眠恢复，统一经 try_heal_desktop_layer 自愈；
     // 同时处理 WM_POWERBROADCAST 的电源状态变化（暂停/恢复壁纸）。
@@ -777,6 +801,8 @@ pub fn run() {
         tray_paused: AtomicBool::new(false),
         tray_pause_resume_item: OnceLock::new(),
         tray_pure_mode_item: OnceLock::new(),
+        startup_audio_disabled: AtomicBool::new(audio_disabled),
+        startup_config_errors: Mutex::new(Vec::new()),
     };
 
     // v11.0 内存优化（Wave v11-D）：自定义 Tokio runtime，限制 worker_threads=2 + 512KB 栈 + 8 个阻塞线程
@@ -858,7 +884,7 @@ pub fn run() {
             // 但为保险起见前端 listener 也处理"启动期已降级"的初始 toast。
             if audio_disabled {
                 tracing::info!("检测到音频降级，emit audio-disabled 事件通知前端");
-                if let Err(e) = app.handle().emit("audio-disabled", ()) {
+                if let Err(e) = app.handle().emit(ui_events::AUDIO_DISABLED, ()) {
                     tracing::warn!(error = %e, "emit audio-disabled 失败");
                 }
             }
@@ -904,7 +930,9 @@ pub fn run() {
                         engine.subscribe_state_changes()
                     };
                     while let Ok(display_id) = rx.recv().await {
-                        if let Err(e) = app_handle.emit("wallpaper-state-changed", display_id) {
+                        if let Err(e) =
+                            app_handle.emit(ui_events::WALLPAPER_STATE_CHANGED, display_id)
+                        {
                             tracing::warn!(error = %e, "emit wallpaper-state-changed 失败：前端 UI 可能不刷新");
                         }
                     }
@@ -923,29 +951,47 @@ pub fn run() {
                 let engine = state.wallpaper_engine.clone();
                 let cm = state.config_manager.clone();
                 state.config_manager.set_on_config_changed(Arc::new(move || {
-                    if let Err(e) = app_handle.emit("config-changed", ()) {
+                    if let Err(e) = app_handle.emit(ui_events::CONFIG_CHANGED, ()) {
                         tracing::warn!(error = %e, "emit config-changed 失败：前端 UI 可能不刷新");
                     }
-                    scheduler_wake.notify_waiters();
                     let engine = engine.clone();
                     let cm = cm.clone();
+                    let scheduler_wake = scheduler_wake.clone();
                     tauri::async_runtime::spawn(async move {
-                        let mut engine = engine.lock().await;
-                        engine.set_arrangement(cm.get_config().arrangement);
-                        // 配置热重载后重新种入 `[scaling].modes`（配置为持久化真相源）：
-                        // 手工编辑 config.toml 的缩放变更须即时进入引擎，而非等重启。
-                        // 仅持 engine 锁，符合 state.rs「engine → desktop」锁顺序约定。
-                        engine.seed_scaling_modes(&cm.get_config().scaling.modes);
-                        // 配置热重载后同步播放设置（音量 / 静音 / 速度），
-                        // 使后续新建渲染器沿用最新配置值。
-                        let cfg = cm.get_config();
-                        engine.set_playback_settings(
-                            cfg.audio.volume,
-                            cfg.audio.muted,
-                            cfg.video.speed,
-                        );
-                        engine.set_video_quality(cfg.video.quality);
-                        engine.set_hdr_passthrough(cfg.video.hdr_passthrough);
+                        let pending_scaling = {
+                            let mut engine = engine.lock().await;
+                            let cfg = cm.get_config();
+                            engine.set_arrangement(cfg.arrangement);
+                            // SD-22：补种 GIF 内存策略，与 update_config 命令路径对齐
+                            //（此前热重载漏掉 [gif] 策略，手工编辑后不生效直到重启）。
+                            engine.set_gif_memory_strategy(
+                                cfg.gif.memory_strategy,
+                                cfg.gif.balanced_keep_frames,
+                                cfg.gif.max_memory_mb,
+                            );
+                            // 配置热重载后同步播放设置（音量 / 静音 / 速度）：同时更新
+                            // 新建渲染器种子与运行中渲染器（SD-15）。
+                            engine.sync_playback_settings(
+                                cfg.audio.volume,
+                                cfg.audio.muted,
+                                cfg.video.speed,
+                            );
+                            engine.set_video_quality(cfg.video.quality);
+                            engine.set_hdr_passthrough(cfg.video.hdr_passthrough);
+                            // 配置热重载后同步 `[scaling].modes`（配置为持久化真相源）：
+                            // 非视频屏即时下发；视频屏返回待重建项，释放锁后走共享编排
+                            // （SD-25：仅种 map 会被 same_target 短路导致画面不跟随）。
+                            // 仅持 engine 锁，符合 state.rs「engine → desktop」锁顺序约定。
+                            engine.sync_scaling_modes(&cfg.scaling.modes)
+                        };
+                        crate::wallpaper_switch::rebuild_pending_scaling_modes(
+                            &engine,
+                            pending_scaling,
+                        )
+                        .await;
+                        // SD-23：全部 seed / 视频缩放重建完成后再唤醒调度器，避免主循环
+                        // rebuild / 轮换早于 seed 执行而使用旧缩放 / 画质 / HDR / GIF 策略。
+                        scheduler_wake.notify_waiters();
                     });
                 }));
             }
@@ -1028,10 +1074,8 @@ pub fn run() {
                         }
                         "pause_resume" => {
                             if let Some(state) = app.try_state::<AppState>() {
-                                // 切换暂停状态（乐观更新；spawn 内失败时回滚）
-                                let now_paused = !state.tray_paused.load(Ordering::SeqCst);
-                                state.tray_paused.store(now_paused, Ordering::SeqCst);
-                                // 通过异步任务获取 engine 锁后调用快速路径方法
+                                // SD-52：托盘「暂停/恢复」以引擎全局暂停位图为权威（含全屏 /
+                                // 电池自动暂停与托盘暂停），不再依赖可能滞后的 tray_paused。
                                 let engine = state.wallpaper_engine.clone();
                                 // B3 / DR-38：恢复成功后唤醒调度器重算 deadline。
                                 let scheduler_wake = state.scheduler.wake.clone();
@@ -1039,57 +1083,55 @@ pub fn run() {
                                 let app_handle = app.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let mut engine = engine.lock().await;
-                                    // C-008 修复：检查 failed 列表，部分失败时回滚 tray_paused 与菜单文本
-                                    let failed = if now_paused {
-                                        engine.pause_all_fast(PauseReason::TRAY).unwrap_or_default()
+                                    let currently_paused =
+                                        !engine.pause_reasons_snapshot().is_empty();
+                                    let failed = if currently_paused {
+                                        // 恢复：仅清除位图中实际置位的全局暂停原因（托盘 /
+                                        // 全屏 / 电池）；最后一个原因清除时 resume_all_fast
+                                        // 下发 Resume 并重建被终止的渲染器。
+                                        let snapshot = engine.pause_reasons_snapshot();
+                                        let mut failed = Vec::new();
+                                        for reason in [
+                                            PauseReason::TRAY,
+                                            PauseReason::FULLSCREEN,
+                                            PauseReason::BATTERY,
+                                        ] {
+                                            if snapshot.contains(reason) {
+                                                failed.extend(
+                                                    engine.resume_all_fast(reason).unwrap_or_default(),
+                                                );
+                                            }
+                                        }
+                                        failed
                                     } else {
-                                        engine.resume_all_fast(PauseReason::TRAY).unwrap_or_default()
+                                        engine.pause_all_fast(PauseReason::TRAY).unwrap_or_default()
                                     };
+                                    let paused_after = !engine.pause_reasons_snapshot().is_empty();
+                                    drop(engine);
                                     // B3 / DR-38：托盘恢复成功后唤醒调度器重算 deadline（不补时）。
-                                    if !now_paused {
+                                    if !paused_after {
                                         scheduler_wake.notify_waiters();
+                                    }
+                                    // SD-52：按引擎位图同步 tray_paused 与菜单文本（部分失败
+                                    // 回置位时保持暂停文本，下次点击重试）。
+                                    if let Some(app_state) = app_handle.try_state::<AppState>() {
+                                        crate::state::sync_tray_pause_ui(&app_state, paused_after);
                                     }
                                     if !failed.is_empty() {
                                         tracing::warn!(
                                             failed_count = failed.len(),
                                             failed = ?failed,
-                                            action = if now_paused { "pause_all_fast" } else { "resume_all_fast" },
-                                            "托盘菜单 pause/resume 部分失败，回滚 tray_paused 与菜单文本"
+                                            currently_paused,
+                                            "托盘菜单 pause/resume 部分失败（托盘状态已按引擎位图同步）"
                                         );
-                                        if let Some(app_state) = app_handle.try_state::<AppState>() {
-                                            app_state.tray_paused.store(!now_paused, Ordering::SeqCst);
-                                            // 回滚菜单文本（set_text 内部会阻塞等待主线程，
-                                            // 而菜单事件在主线程派发，因此需在非主线程调用以避免死锁）。
-                                            // T06：改用 spawn_blocking 复用 tokio 阻塞线程池，
-                                            // 避免每次菜单点击都创建新 OS 线程。
-                                            let rollback_text = if now_paused { "暂停壁纸" } else { "恢复壁纸" };
-                                            if let Some(item) = app_state.tray_pause_resume_item.get().cloned() {
-                                                tokio::task::spawn_blocking(move || {
-                                                    if let Err(e) = item.set_text(rollback_text) {
-                                                        tracing::warn!(error = %e, "回滚托盘菜单文本失败");
-                                                    }
-                                                });
-                                            }
-                                        }
+                                    }
+                                    if currently_paused {
+                                        tracing::info!("通过托盘菜单恢复所有壁纸");
+                                    } else {
+                                        tracing::info!("通过托盘菜单暂停所有壁纸");
                                     }
                                     // 状态变更 emit 由全局订阅任务统一处理（详见 lib.rs setup 闭包）
                                 });
-                                if now_paused {
-                                    tracing::info!("通过托盘菜单暂停所有壁纸");
-                                } else {
-                                    tracing::info!("通过托盘菜单恢复所有壁纸");
-                                }
-                                // 乐观更新菜单文本（部分失败时上面 spawn_blocking 内会回滚文本）。
-                                // T06：改用 spawn_blocking 复用 tokio 阻塞线程池，
-                                // 避免每次菜单点击都创建新 OS 线程。
-                                let new_text = if now_paused { "恢复壁纸" } else { "暂停壁纸" };
-                                if let Some(item) = state.tray_pause_resume_item.get().cloned() {
-                                    tokio::task::spawn_blocking(move || {
-                                        if let Err(e) = item.set_text(new_text) {
-                                            tracing::warn!(error = %e, "更新托盘菜单文本失败");
-                                        }
-                                    });
-                                }
                             }
                         }
                         "quit" => {
@@ -1319,23 +1361,21 @@ pub fn run() {
             resume_wallpaper,
             get_config,
             update_config,
+            patch_config,
             get_arrangement,
             update_arrangement,
-            set_volume,
-            toggle_mute,
-            set_mute,
             apply_playback_setting,
             apply_scaling_mode,
             set_interaction_mode,
+            get_interaction_mode,
             get_displays,
             get_memory_report,
+            get_startup_notices,
             report_lifecycle_mark,
             get_wallpaper_state,
             open_file_dialog,
             toggle_auto_start,
             get_auto_start_status,
-            set_scaling_mode,
-            set_speed,
             check_desktop_status,
             get_rotation_config,
             update_rotation_config,

@@ -50,5 +50,5 @@ pub use manager::{
 pub use playback::{PlaybackState, PlaybackStore, Unit, PLAYBACK_SCHEMA_VERSION};
 pub use thumbnail::{
     boot_frame_cache_path, generate_boot_frame, generate_thumbnail, generate_video_thumbnail,
-    is_boot_frame_path, thumbnail_cache_path, BOOT_FRAME_DIR_NAME,
+    is_boot_frame_path, thumbnail_cache_path, thumbnail_cache_path_if_fresh, BOOT_FRAME_DIR_NAME,
 };
